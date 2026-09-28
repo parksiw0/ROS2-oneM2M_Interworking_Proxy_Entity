@@ -22,26 +22,29 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ipe.adapter.messages import TranscodeError, extract_source_ts, from_canonical, parse_message
-from ipe.adapter.qos import build_qos_profile, check_compatible
+from ipe.adapter.qos import build_qos_profile
 from ipe.core.models import ActionSpec, ServiceSpec, TopicIR, TopicSpec
 from ipe.qos import engine as qosmod
+from ipe.qos._shared import duration_ms
 from ipe.qos.codec import endpoint_to_peer
-from ipe.qos.configuration import command_qos_violation
 from ipe.qos.models import ACTION_QOS_CHANNELS
 
 log = logging.getLogger(__name__)
 
-EventHook = Callable[[str, str, dict[str, Any]], None]   # (category, severity, payload)
+EventHook = Callable[[str, str, dict[str, Any]], None]  # (category, severity, payload)
 
 
 def _load(kind: str, type_str: str) -> Any:
     if kind == "msg":
         from rosidl_runtime_py.utilities import get_message
+
         return get_message(type_str)
     if kind == "srv":
         from rosidl_runtime_py.utilities import get_service
+
         return get_service(type_str)
     from rosidl_runtime_py.utilities import get_action
+
     return get_action(type_str)
 
 
@@ -51,29 +54,39 @@ def _event_callbacks(kind: str) -> Any:
         from rclpy import event_handler as mod
     except ImportError:
         from rclpy import qos_event as mod
-    return getattr(mod, "SubscriptionEventCallbacks" if kind == "sub"
-                   else "PublisherEventCallbacks")
+    return getattr(
+        mod, "SubscriptionEventCallbacks" if kind == "sub" else "PublisherEventCallbacks"
+    )
 
 
 def _supported_axes(cb_cls: Any, axes: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """콜백 클래스 시그니처에 없는 축 제거 — Humble에는 matched/incompatible_type
     kwarg 자체가 없어 생성자가 TypeError를 낸다(§4.6.1의 배포판 격차)."""
     import inspect
+
     params = inspect.signature(cb_cls.__init__).parameters
-    return ({k: v for k, v in axes.items() if k in params},
-            [k for k in axes if k not in params])
+    return ({k: v for k, v in axes.items() if k in params}, [k for k in axes if k not in params])
 
 
 def _qos_event_fields(info: Any) -> dict[str, Any]:
     """incompatible 계열 상태 구조체 → 구조화 필드(policy/total_count, §4.6.1)."""
-    out: dict[str, Any] = {"info": str(info)}
-    tc = getattr(info, "total_count", None)
-    if tc is not None:
-        out["total_count"] = tc
+    out: dict[str, Any] = {}
+    for field_name in (
+        "total_count",
+        "total_count_change",
+        "alive_count",
+        "not_alive_count",
+        "alive_count_change",
+        "not_alive_count_change",
+    ):
+        value = getattr(info, field_name, None)
+        if value is not None:
+            out[field_name] = value
     kind = getattr(info, "last_policy_kind", None)
     if kind is not None:
         try:
             from rclpy.qos import qos_policy_name_from_kind
+
             out["policy"] = qos_policy_name_from_kind(kind)
         except Exception:
             out["policy"] = str(kind)
@@ -89,10 +102,14 @@ _ACTION_CHAN_KWARG = {ch: f"{ch}_qos_profile" for ch in ACTION_QOS_CHANNELS}
 class _ObserveState:
     spec: TopicSpec
     subscription: Any
-    applied_qos: Any = None              # reconcile+guard 결과 — rebind 비교 기준
+    applied_qos: Any = None  # reconcile+guard 결과 — rebind 비교 기준
     seq: int = 0
     last_arrival_mono: float | None = None
     stale_flagged: bool = False
+    writer_activity: dict[str, tuple[float, float | None, bool | None]] = field(
+        default_factory=dict
+    )
+    writer_lifespans: dict[str, int | None] = field(default_factory=dict)
     offered_peers: list[dict[str, Any]] = field(default_factory=list)
     events: list[str] = field(default_factory=list)
 
@@ -106,6 +123,7 @@ class _CommandState:
     last_publish_mono: float | None = None
     watchdog_fired: bool = False
     recent_hashes: list[tuple[str, float]] = field(default_factory=list)
+    pending_acks: list[tuple[str, float, bool]] = field(default_factory=list)
     requested_peers: list[dict[str, Any]] = field(default_factory=list)
     events: list[str] = field(default_factory=list)
 
@@ -115,15 +133,22 @@ class _ActionState:
     spec: ActionSpec
     client: Any
     action_class: Any
-    handles: dict[str, Any] = field(default_factory=dict)        # 우리 goalId -> goal handle
-    sent: set[str] = field(default_factory=set)                  # 전송됐지만 handle 대기 중인 goalId
-    pending_cancel: set[str] = field(default_factory=set)        # handle보다 cancel이 먼저 온 goalId
+    handles: dict[str, Any] = field(default_factory=dict)  # 우리 goalId -> goal handle
+    sent: set[str] = field(default_factory=set)  # 전송됐지만 handle 대기 중인 goalId
+    pending_cancel: set[str] = field(default_factory=set)  # handle보다 cancel이 먼저 온 goalId
 
 
 class GenericROS2Adapter:
-    def __init__(self, node: Any, on_topic_ir: Callable[[TopicIR], None], on_event: EventHook,
-                 qos_strictness: str = "reject", *, self_echo_window_sec: float = 0.5,
-                 qos_event_coalesce_sec: float = 5.0) -> None:
+    def __init__(
+        self,
+        node: Any,
+        on_topic_ir: Callable[[TopicIR], None],
+        on_event: EventHook,
+        qos_strictness: str = "reject",
+        *,
+        self_echo_window_sec: float = 0.5,
+        qos_event_coalesce_sec: float = 5.0,
+    ) -> None:
         self.node = node
         self.on_topic_ir = on_topic_ir
         self.on_event = on_event
@@ -135,7 +160,7 @@ class GenericROS2Adapter:
         self.services: dict[tuple[str, str], dict[str, Any]] = {}
         self.actions: dict[tuple[str, str], _ActionState] = {}
         self._reentrant = None
-        self._qos_event_last: dict[tuple[str, str], float] = {}
+        self._qos_event_last: dict[tuple[str, ...], float] = {}
         self._qos_dirty: set[tuple[str, str]] = set()
         self._qos_dirty_last: dict[tuple[str, str], float] = {}
         self._unsupported_event_axes_reported: set[tuple[str, str]] = set()
@@ -146,9 +171,11 @@ class GenericROS2Adapter:
             own = (self.node.get_name(), self.node.get_namespace())
         except Exception:
             return list(infos)
-        return [info for info in infos if (
-            getattr(info, "node_name", None), getattr(info, "node_namespace", None)
-        ) != own]
+        return [
+            info
+            for info in infos
+            if (getattr(info, "node_name", None), getattr(info, "node_namespace", None)) != own
+        ]
 
     @staticmethod
     def type_available(kind: str, type_str: str | None) -> bool:
@@ -172,15 +199,24 @@ class GenericROS2Adapter:
             axis,
         )
 
-    def _load_or_report(self, kind: str, type_str: str,
-                        spec: TopicSpec | ServiceSpec | ActionSpec) -> Any | None:
+    def _load_or_report(
+        self, kind: str, type_str: str, spec: TopicSpec | ServiceSpec | ActionSpec
+    ) -> Any | None:
         """타입 로드 — 실패는 typeLoadError 이벤트로 보고하고 None (bind_* 공용)."""
         try:
             return _load(kind, type_str)
         except Exception as e:
-            self._event("provisioningStatus", "error",
-                        {"event": "typeLoadError", "interface": spec.interface,
-                         "robot": spec.robot_id, "type": type_str, "error": str(e)})
+            self._event(
+                "provisioningStatus",
+                "error",
+                {
+                    "event": "typeLoadError",
+                    "interface": spec.interface,
+                    "robot": spec.robot_id,
+                    "type": type_str,
+                    "error": str(e),
+                },
+            )
             return None
 
     # ------------------------------------------------------------------
@@ -195,6 +231,7 @@ class GenericROS2Adapter:
         준비 완료로 오판되지 않게 한다.
         """
         from rclpy.action import get_action_names_and_types
+
         try:
             from rclpy.action import get_action_server_names_and_types_by_node
         except ImportError:  # 구형 rclpy는 전역 action 목록만 제공한다.
@@ -204,8 +241,10 @@ class GenericROS2Adapter:
         own_ns = self.node.get_namespace()
 
         def remote(info: Any) -> bool:
-            return not (getattr(info, "node_name", None) == own_name
-                        and getattr(info, "node_namespace", None) == own_ns)
+            return not (
+                getattr(info, "node_name", None) == own_name
+                and getattr(info, "node_namespace", None) == own_ns
+            )
 
         def usable_namespace(value: Any) -> bool:
             namespace = str(value or "")
@@ -223,13 +262,12 @@ class GenericROS2Adapter:
             ]
         except Exception:
             remote_nodes = []
-        graph_namespaces = sorted({node_ns for _node_name, node_ns in remote_nodes
-                                   if usable_namespace(node_ns)})
+        graph_namespaces = sorted(
+            {node_ns for _node_name, node_ns in remote_nodes if usable_namespace(node_ns)}
+        )
         has_root_nodes = any(node_ns == "/" for _node_name, node_ns in remote_nodes)
         graph_namespace = (
-            graph_namespaces[0]
-            if len(graph_namespaces) == 1 and not has_root_nodes
-            else None
+            graph_namespaces[0] if len(graph_namespaces) == 1 and not has_root_nodes else None
         )
 
         topics: list[tuple[str, list[str]]] = []
@@ -239,20 +277,18 @@ class GenericROS2Adapter:
             if "/_action/" in name:
                 continue
             try:
-                publishers = [x for x in self.node.get_publishers_info_by_topic(name)
-                              if remote(x)]
-                subscriptions = [x for x in self.node.get_subscriptions_info_by_topic(name)
-                                 if remote(x)]
+                publishers = [x for x in self.node.get_publishers_info_by_topic(name) if remote(x)]
+                subscriptions = [
+                    x for x in self.node.get_subscriptions_info_by_topic(name) if remote(x)
+                ]
             except Exception:
                 publishers, subscriptions = [], []
             if not publishers and not subscriptions:
                 continue
             topic_directions[name] = (
-                "both" if publishers and subscriptions
-                else "observe" if publishers else "command"
+                "both" if publishers and subscriptions else "observe" if publishers else "command"
             )
-            namespaces = {getattr(x, "node_namespace", "")
-                          for x in (*publishers, *subscriptions)}
+            namespaces = {getattr(x, "node_namespace", "") for x in (*publishers, *subscriptions)}
             owners = sorted(x for x in namespaces if usable_namespace(x))
             # Use a graph-wide fallback only when every remote node is namespaced.
             if not owners and graph_namespace:
@@ -263,8 +299,8 @@ class GenericROS2Adapter:
         services = self.node.get_service_names_and_types()
         try:
             own_services = {
-                name for name, _types in
-                self.node.get_service_names_and_types_by_node(own_name, own_ns)
+                name
+                for name, _types in self.node.get_service_names_and_types_by_node(own_name, own_ns)
             }
         except Exception:
             own_services = set()
@@ -275,7 +311,8 @@ class GenericROS2Adapter:
             for node_name, node_ns in remote_nodes:
                 try:
                     for name, _types in self.node.get_service_names_and_types_by_node(
-                            node_name, node_ns):
+                        node_name, node_ns
+                    ):
                         remote_services.add(name)
                         service_owners.setdefault(name, set()).add(node_ns)
                 except Exception:
@@ -299,13 +336,13 @@ class GenericROS2Adapter:
                 for node_name, node_ns in remote_nodes:
                     try:
                         for name, _types in get_action_server_names_and_types_by_node(
-                                self.node, node_name, node_ns):
+                            self.node, node_name, node_ns
+                        ):
                             remote_actions.add(name)
                             action_owners.setdefault(name, set()).add(node_ns)
                     except Exception:
                         continue
-                actions = [(name, types) for name, types in actions
-                           if name in remote_actions]
+                actions = [(name, types) for name, types in actions if name in remote_actions]
             except Exception:
                 pass
         # 액션 내부 엔티티(/_action/)는 service에서도 숨긴다.
@@ -317,10 +354,13 @@ class GenericROS2Adapter:
             "topic_directions": topic_directions,
             "owners": {
                 "topics": topic_owners,
-                "services": {k: sorted(x for x in v if usable_namespace(x))
-                             for k, v in service_owners.items()},
-                "actions": {k: sorted(x for x in v if usable_namespace(x))
-                            for k, v in action_owners.items()},
+                "services": {
+                    k: sorted(x for x in v if usable_namespace(x))
+                    for k, v in service_owners.items()
+                },
+                "actions": {
+                    k: sorted(x for x in v if usable_namespace(x)) for k, v in action_owners.items()
+                },
             },
         }
 
@@ -338,41 +378,87 @@ class GenericROS2Adapter:
         if msg_class is None:
             return False
 
-        infos = self._remote_endpoint_infos(
-            self.node.get_publishers_info_by_topic(spec.interface)
-        )
+        infos = self._remote_endpoint_infos(self.node.get_publishers_info_by_topic(spec.interface))
         offered = [i.qos_profile for i in infos]
-        resolved, events = qosmod.reconcile_observe(offered, spec.qos_for("observe"),
-                                                    has_explicit=spec.qos_explicit,
-                                                    explicit_fields=spec.qos_explicit_fields)
+        resolved, events = qosmod.reconcile_observe(
+            offered,
+            spec.qos_for("observe"),
+            has_explicit=spec.qos_explicit,
+            explicit_fields=spec.qos_explicit_fields,
+        )
         # observe에서 offered보다 엄격한 deadline/lease/liveliness는 매칭을 0으로 만든다
-        guarded, strict_events = qosmod.strictness_guard(resolved, offered,
-                                                         self.qos_strictness)
+        guarded, strict_events = qosmod.strictness_guard(resolved, offered, self.qos_strictness)
         for ev in strict_events:
-            self._event("qosStatus", "warning",
-                        {"event": ev, "interface": spec.interface, "robot": spec.robot_id})
+            self._event(
+                "qosStatus",
+                "warning",
+                {"event": ev, "interface": spec.interface, "robot": spec.robot_id},
+            )
         if strict_events and self.qos_strictness == "reject":
-            self._event("provisioningStatus", "error",
-                        {"event": "qosStrictnessViolation", "interface": spec.interface,
-                         "robot": spec.robot_id, "violations": strict_events})
+            self._event(
+                "provisioningStatus",
+                "error",
+                {
+                    "event": "qosStrictnessViolation",
+                    "interface": spec.interface,
+                    "robot": spec.robot_id,
+                    "violations": strict_events,
+                },
+            )
             return False
         resolved = guarded
+        if (
+            offered
+            and not any(getattr(p, "depth", 0) > 0 for p in offered)
+            and not spec.qos_explicit_fields.intersection({"history", "depth"})
+        ):
+            self._event(
+                "qosStatus",
+                "info",
+                {
+                    "event": "historyDiscoveryUnavailable",
+                    "interface": spec.interface,
+                    "robot": spec.robot_id,
+                    "history": resolved.history,
+                    "depth": resolved.depth,
+                    "source": "configuredFallback",
+                    "reason": "RMW does not expose remote HISTORY/depth",
+                },
+            )
         for ev in events:
             severity = "info" if ev == "noPublisherFallback" else "warning"
-            self._event("qosStatus", severity,
-                        {"event": ev, "interface": spec.interface, "robot": spec.robot_id})
-        profile = build_qos_profile(resolved)
+            self._event(
+                "qosStatus",
+                severity,
+                {"event": ev, "interface": spec.interface, "robot": spec.robot_id},
+            )
+        profile = build_qos_profile(resolved, activity_monitor=True)
 
-        def callback(msg: Any, _key: tuple[str, str] = key) -> None:
-            self._on_observe_msg(_key, msg)
+        def callback(msg: Any, info: Any) -> None:
+            self._on_observe_msg(key, msg, info)
 
+        callback.__dict__["_ipe_message_info"] = True
         sub = self._create_subscription_degrading(msg_class, spec, profile, callback)
         if sub is None:
             return False
         self.observes[key] = _ObserveState(
-            spec=spec, subscription=sub, applied_qos=resolved,
+            spec=spec,
+            subscription=sub,
+            applied_qos=resolved,
+            writer_lifespans={
+                bytes(i.endpoint_gid).hex(): duration_ms(i.qos_profile.lifespan) for i in infos
+            },
             offered_peers=[endpoint_to_peer(i, "pub") for i in infos],
-            events=list(dict.fromkeys([*events, *strict_events])))
+            events=list(dict.fromkeys([*events, *strict_events])),
+        )
+        if resolved.liveliness == "MANUAL_BY_TOPIC":
+            state = self.observes[key]
+            writer = (
+                next(iter(state.writer_lifespans))
+                if len(state.writer_lifespans) == 1
+                else "topicAggregate"
+            )
+            state.writer_activity[writer] = (time.monotonic(), None, None)
         log.info("observe bound: %s [%s] (%s)", spec.interface, spec.msg_type, spec.robot_id)
         return True
 
@@ -403,16 +489,21 @@ class GenericROS2Adapter:
         peers = [endpoint_to_peer(i, "pub") for i in infos]
         changed = peers != st.offered_peers
         st.offered_peers = peers
+        st.writer_lifespans = {
+            bytes(i.endpoint_gid).hex(): duration_ms(i.qos_profile.lifespan) for i in infos
+        }
         if not infos:
-            return changed   # publisher 부재는 변화가 아니다 — fallback 유지
+            return changed  # publisher 부재는 변화가 아니다 — fallback 유지
         offered = [i.qos_profile for i in infos]
-        new_spec, events = qosmod.reconcile_observe(offered, st.spec.qos_for("observe"),
-                                                    has_explicit=st.spec.qos_explicit,
-                                                    explicit_fields=st.spec.qos_explicit_fields)
+        new_spec, events = qosmod.reconcile_observe(
+            offered,
+            st.spec.qos_for("observe"),
+            has_explicit=st.spec.qos_explicit,
+            explicit_fields=st.spec.qos_explicit_fields,
+        )
         # applied_qos는 가드 적용 후 값 — 같은 기준으로 비교해야 demote 강등
         # 토픽이 offered 불변인데도 폴마다 rebind를 반복하지 않는다
-        guarded_new, strict_events = qosmod.strictness_guard(new_spec, offered,
-                                                             self.qos_strictness)
+        guarded_new, strict_events = qosmod.strictness_guard(new_spec, offered, self.qos_strictness)
         if guarded_new == st.applied_qos:
             ev_all = list(dict.fromkeys([*events, *strict_events]))
             if ev_all != st.events:
@@ -423,9 +514,11 @@ class GenericROS2Adapter:
         self.unbind_observe(key)
         if self.bind_observe(st.spec):
             self.observes[key].seq = seq
-            self._event("qosStatus", "warning",
-                        {"event": "qosRebind", "interface": st.spec.interface,
-                         "robot": st.spec.robot_id})
+            self._event(
+                "qosStatus",
+                "warning",
+                {"event": "qosRebind", "interface": st.spec.interface, "robot": st.spec.robot_id},
+            )
         return True
 
     def _refresh_command(self, key: tuple[str, str]) -> bool:
@@ -437,22 +530,10 @@ class GenericROS2Adapter:
         changed = peers != st.requested_peers
         st.requested_peers = peers
         if not infos:
-            return changed   # subscriber 부재 — fallback 유지
+            return changed  # subscriber 부재 — fallback 유지
         new_spec, events = qosmod.reconcile_command(
-            [i.qos_profile for i in infos], st.spec.qos_for("command"))
-        violation = command_qos_violation(new_spec.liveliness, new_spec.deadline_ms)
-        if violation:
-            marker = f"unsupportedRequested{violation.title()}"
-            ev_all = list(dict.fromkeys([*events, marker]))
-            if ev_all != st.events:
-                st.events = ev_all
-                self._event(
-                    "commandStatus", "error",
-                    {"event": "unsupportedRequestedQoS", "interface": st.spec.interface,
-                     "robot": st.spec.robot_id, "policy": violation},
-                )
-                changed = True
-            return changed
+            [i.qos_profile for i in infos], st.spec.qos_for("command")
+        )
         if new_spec == st.applied_qos:
             ev_all = list(dict.fromkeys(events))
             if ev_all != st.events:
@@ -461,117 +542,45 @@ class GenericROS2Adapter:
             return changed
         self.unbind_command(key)
         if self.bind_command(st.spec):
-            self._event("qosStatus", "warning",
-                        {"event": "qosRebind", "interface": st.spec.interface,
-                         "robot": st.spec.robot_id, "direction": "command"})
+            self._event(
+                "qosStatus",
+                "warning",
+                {
+                    "event": "qosRebind",
+                    "interface": st.spec.interface,
+                    "robot": st.spec.robot_id,
+                    "direction": "command",
+                },
+            )
         return True
-
-    def check_candidate(self, key: tuple[str, str], candidate: Any,
-                        direction: str, explicit_fields: frozenset[str] | None = None) -> tuple[bool, list[str]]:
-        """qos_update 후보의 예측 판정(§4.5.3-3) — reconcile+guard 재실행 후
-        check_compatible. (False, 이유)=거부, (True, 이유)=수락(+경고)."""
-        iface = key[1]
-        if direction == "observe":
-            offered = [i.qos_profile for i in self._remote_endpoint_infos(
-                self.node.get_publishers_info_by_topic(iface)
-            )]
-            state = self.observes.get(key)
-            fields = self._candidate_fields(state.spec if state else None, candidate, explicit_fields)
-            resolved, _ = qosmod.reconcile_observe(
-                offered, candidate, has_explicit=bool(fields), explicit_fields=fields)
-            guarded, strict = qosmod.strictness_guard(resolved, offered,
-                                                      self.qos_strictness)
-            if strict and self.qos_strictness == "reject":
-                return False, strict
-            profile = build_qos_profile(guarded)
-            pairs = [(o, profile) for o in offered]
-        else:
-            requested = [i.qos_profile for i in self._remote_endpoint_infos(
-                self.node.get_subscriptions_info_by_topic(iface)
-            )]
-            resolved, _ = qosmod.reconcile_command(requested, candidate)
-            violation = command_qos_violation(resolved.liveliness, resolved.deadline_ms)
-            if violation:
-                return False, [f"unsupported command QoS requested: {violation}"]
-            profile = build_qos_profile(resolved)
-            pairs = [(profile, r) for r in requested]
-        warnings: list[str] = []
-        for pub_q, sub_q in pairs:
-            ok, reasons = check_compatible(pub_q, sub_q)
-            if not ok:
-                return False, reasons
-            warnings.extend(reasons)
-        return True, list(dict.fromkeys(warnings))
-
-    def rebind_direction(self, key: tuple[str, str], new_qos: Any,
-                         direction: str, explicit_fields: frozenset[str] | None = None) -> bool:
-        """Rebind only the endpoint direction whose configured QoS changed."""
-        if direction == "observe":
-            ost = self.observes.get(key)
-            if ost is None:
-                return False
-            old_qos = ost.spec.qos_for("observe")
-            old_explicit, old_fields = ost.spec.qos_explicit, ost.spec.qos_explicit_fields
-            fields = self._candidate_fields(ost.spec, new_qos, explicit_fields)
-            ost.spec.set_qos_for("observe", new_qos)
-            ost.spec.qos_explicit = bool(fields)
-            ost.spec.qos_explicit_fields = fields
-            seq = ost.seq
-            self.unbind_observe(key)
-            if self.bind_observe(ost.spec):
-                self.observes[key].seq = seq
-                return True
-            ost.spec.set_qos_for("observe", old_qos)
-            ost.spec.qos_explicit, ost.spec.qos_explicit_fields = old_explicit, old_fields
-            if self.bind_observe(ost.spec):
-                self.observes[key].seq = seq
-            return False
-        cst = self.commands.get(key)
-        if cst is None:
-            return False
-        old_qos = cst.spec.qos_for("command")
-        cst.spec.set_qos_for("command", new_qos)
-        self.unbind_command(key)
-        if self.bind_command(cst.spec):
-            return True
-        cst.spec.set_qos_for("command", old_qos)
-        self.bind_command(cst.spec)
-        return False
-
-    @staticmethod
-    def _candidate_fields(spec, candidate, explicit_fields=None):
-        if spec is None:
-            return frozenset(candidate.__dataclass_fields__) - {"profile"}
-        fields = explicit_fields
-        if fields is None:
-            fields = frozenset(field for field in candidate.__dataclass_fields__
-                               if field != "profile" and getattr(candidate, field) != getattr(spec.qos_for("observe"), field))
-        return spec.qos_explicit_fields | fields
-
-    def rebind_interface(self, key: tuple[str, str], new_qos: Any) -> bool:
-        """Rebind every existing direction for legacy callers."""
-        directions = [name for name, states in (
-            ("observe", self.observes), ("command", self.commands)
-        ) if key in states]
-        return bool(directions) and all(
-            self.rebind_direction(key, new_qos, direction) for direction in directions
-        )
 
     def qos_states(self) -> list[dict[str, Any]]:
         """게시 입력 QoSStateIR 스냅숏 — 방향별 1건 (direction=both는 2건)."""
         out: list[dict[str, Any]] = []
         for (robot, iface), observe_state in self.observes.items():
-            out.append({"robot_id": robot, "interface": iface, "direction": "observe",
-                        "configured": observe_state.spec.qos_for("observe"),
-                        "applied": observe_state.applied_qos,
-                        "peers": list(observe_state.offered_peers),
-                        "events": list(observe_state.events)})
+            out.append(
+                {
+                    "robot_id": robot,
+                    "interface": iface,
+                    "direction": "observe",
+                    "configured": observe_state.spec.qos_for("observe"),
+                    "applied": observe_state.applied_qos,
+                    "peers": list(observe_state.offered_peers),
+                    "events": list(observe_state.events),
+                }
+            )
         for (robot, iface), command_state in self.commands.items():
-            out.append({"robot_id": robot, "interface": iface, "direction": "command",
-                        "configured": command_state.spec.qos_for("command"),
-                        "applied": command_state.applied_qos,
-                        "peers": list(command_state.requested_peers),
-                        "events": list(command_state.events)})
+            out.append(
+                {
+                    "robot_id": robot,
+                    "interface": iface,
+                    "direction": "command",
+                    "configured": command_state.spec.qos_for("command"),
+                    "applied": command_state.applied_qos,
+                    "peers": list(command_state.requested_peers),
+                    "events": list(command_state.events),
+                }
+            )
         return out
 
     def pop_qos_dirty(self) -> set[tuple[str, str]]:
@@ -587,8 +596,9 @@ class GenericROS2Adapter:
         self._qos_dirty_last[key] = now
         self._qos_dirty.add(key)
 
-    def _create_subscription_degrading(self, msg_class: Any, spec: TopicSpec,
-                                       profile: Any, callback: Any) -> Any:
+    def _create_subscription_degrading(
+        self, msg_class: Any, spec: TopicSpec, profile: Any, callback: Any
+    ) -> Any:
         """QoS 이벤트 콜백 등록 — 미지원 축은 하나씩 빼며 재시도(점진 강등)."""
         subscription_callbacks_cls = _event_callbacks("sub")
 
@@ -596,26 +606,41 @@ class GenericROS2Adapter:
 
         def _mk(name: str, severity: str = "warning") -> Callable[[Any], None]:
             def cb(info: Any) -> None:
-                self._event("qosStatus", severity,
-                            {"event": name, "interface": spec.interface,
-                             "robot": spec.robot_id, **_qos_event_fields(info)})
+                self._event(
+                    "qosStatus",
+                    severity,
+                    {
+                        "event": name,
+                        "interface": spec.interface,
+                        "robot": spec.robot_id,
+                        "direction": "observe",
+                        **_qos_event_fields(info),
+                    },
+                )
+
             return cb
 
-        axes = {"deadline": _mk("deadlineMissed"),
-                "liveliness": _mk("livelinessChanged", "info"),
-                "incompatible_qos": _mk("qosMismatch"),
-                "message_lost": _mk("messageLost"),
-                "incompatible_type": _mk("incompatibleType"),
-                # matched(Iron+)는 CIN을 내지 않는 내부 재조정 트리거(§4.6.1)
-                "matched": lambda _info: self._mark_qos_dirty(key)}
+        axes = {
+            "deadline": _mk("deadlineMissed"),
+            "liveliness": _mk("livelinessChanged", "info"),
+            "incompatible_qos": _mk("qosMismatch"),
+            "message_lost": _mk("messageLost"),
+            "incompatible_type": _mk("incompatibleType"),
+            # matched(Iron+)는 CIN을 내지 않는 내부 재조정 트리거(§4.6.1)
+            "matched": lambda _info: self._mark_qos_dirty(key),
+        }
         axes, unsupported = _supported_axes(subscription_callbacks_cls, axes)
         for axis in unsupported:
             self._report_unsupported_event_axis("subscription", axis)
         while True:
             try:
                 return self.node.create_subscription(
-                    msg_class, spec.interface, callback, profile,
-                    event_callbacks=subscription_callbacks_cls(**axes))
+                    msg_class,
+                    spec.interface,
+                    callback,
+                    profile,
+                    event_callbacks=subscription_callbacks_cls(**axes),
+                )
             except Exception as e:
                 name = type(e).__name__
                 if "UnsupportedEventType" in name and axes:
@@ -623,12 +648,20 @@ class GenericROS2Adapter:
                     axes.pop(dropped)
                     self._report_unsupported_event_axis("subscription", dropped)
                     continue
-                self._event("provisioningStatus", "error",
-                            {"event": "subscribeFailed", "interface": spec.interface,
-                             "robot": spec.robot_id, "error": str(e), "key": str(key)})
+                self._event(
+                    "provisioningStatus",
+                    "error",
+                    {
+                        "event": "subscribeFailed",
+                        "interface": spec.interface,
+                        "robot": spec.robot_id,
+                        "error": str(e),
+                        "key": str(key),
+                    },
+                )
                 return None
 
-    def _on_observe_msg(self, key: tuple[str, str], msg: Any) -> None:
+    def _on_observe_msg(self, key: tuple[str, str], msg: Any, info: Any = None) -> None:
         st = self.observes.get(key)
         if st is None:
             return
@@ -636,6 +669,38 @@ class GenericROS2Adapter:
             now_mono = time.monotonic()
             st.last_arrival_mono = now_mono
             st.stale_flagged = False
+            writer = bytes(getattr(info, "publisher_gid", b"")).hex()
+            attribution = "ddsPublisherGid"
+            if not writer:
+                if len(st.writer_lifespans) == 1:
+                    writer = next(iter(st.writer_lifespans))
+                    attribution = "singleDiscoveredWriter"
+                else:
+                    writer = "topicAggregate"
+                    attribution = "topicAggregate"
+            writer_lifespan = st.writer_lifespans.get(writer)
+            if attribution == "topicAggregate":
+                finite = [ms for ms in st.writer_lifespans.values() if ms is not None]
+                writer_lifespan = min(finite) if finite else None
+            source_ns = getattr(info, "source_timestamp", 0)
+            source_time = source_ns / 1e9 if source_ns > 0 else None
+            if st.applied_qos.liveliness == "MANUAL_BY_TOPIC":
+                previous = st.writer_activity.get(writer)
+                st.writer_activity[writer] = (now_mono, source_time, True)
+                if previous is None or not previous[2]:
+                    self._event(
+                        "qosStatus",
+                        "info",
+                        {
+                            "event": "writerActivityAlive",
+                            "interface": st.spec.interface,
+                            "robot": st.spec.robot_id,
+                            "writer": writer,
+                            "monitor": "topicActivityApproximation",
+                            "sourceTimestamp": source_time,
+                            "writerAttribution": attribution,
+                        },
+                    )
             payload = parse_message(msg)
 
             # direction=both 자기 에코 억제 (모듈 docstring 참고)
@@ -659,25 +724,36 @@ class GenericROS2Adapter:
                 ingest_ts=time.time(),
                 seq=st.seq,
                 payload=payload,
-                metadata={},
+                metadata={
+                    "dds_source_ts": source_time,
+                    "writer_gid": writer,
+                    "applied_qos": st.applied_qos,
+                    "writer_lifespan_ms": writer_lifespan,
+                    "writer_attribution": attribution,
+                },
             )
             self.on_topic_ir(ir)
         except Exception as e:
-            self._event("topicHealth", "error",
-                        {"event": "observeError", "interface": st.spec.interface,
-                         "robot": st.spec.robot_id, "error": str(e)})
+            self._event(
+                "topicHealth",
+                "error",
+                {
+                    "event": "observeError",
+                    "interface": st.spec.interface,
+                    "robot": st.spec.robot_id,
+                    "error": str(e),
+                },
+            )
 
     @staticmethod
     def _payload_hash(payload: dict[str, Any]) -> str:
-        return hashlib.sha1(
-            json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+        return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
     def _is_self_echo(self, cmd: _CommandState, payload: dict[str, Any], now: float) -> bool:
         """자기 발행 1회당 정확히 1회만 억제(매칭 해시 소비) — 제3자의 동일
         페이로드가 연속 억제되는 경로를 구조적으로 차단한다(§10)."""
         h = self._payload_hash(payload)
-        fresh = [(ph, ts) for ph, ts in cmd.recent_hashes
-                 if now - ts < self.self_echo_window_sec]
+        fresh = [(ph, ts) for ph, ts in cmd.recent_hashes if now - ts < self.self_echo_window_sec]
         for i, (ph, _ts) in enumerate(fresh):
             if ph == h:
                 del fresh[i]
@@ -715,53 +791,65 @@ class GenericROS2Adapter:
         )
         requested = [i.qos_profile for i in infos]
         resolved, events = qosmod.reconcile_command(requested, spec.qos_for("command"))
-        violation = command_qos_violation(resolved.liveliness, resolved.deadline_ms)
-        if violation:
-            self._event(
-                "commandStatus", "error",
-                {"event": "unsupportedRequestedQoS", "interface": spec.interface,
-                 "robot": spec.robot_id, "policy": violation},
-            )
-            return False
         for ev in events:
             severity = "info" if ev == "noSubscriberFallback" else "warning"
-            self._event("qosStatus", severity,
-                        {"event": ev, "interface": spec.interface, "robot": spec.robot_id})
+            self._event(
+                "qosStatus",
+                severity,
+                {"event": ev, "interface": spec.interface, "robot": spec.robot_id},
+            )
         profile = build_qos_profile(resolved)
         pub = self._create_publisher_degrading(msg_class, spec, profile, key)
         self.commands[key] = _CommandState(
-            spec=spec, publisher=pub, msg_class=msg_class, applied_qos=resolved,
+            spec=spec,
+            publisher=pub,
+            msg_class=msg_class,
+            applied_qos=resolved,
             requested_peers=[endpoint_to_peer(i, "sub") for i in infos],
-            events=list(events))
+            events=list(events),
+        )
         log.info("command bound: %s [%s] (%s)", spec.interface, spec.msg_type, spec.robot_id)
         return True
 
-    def _create_publisher_degrading(self, msg_class: Any, spec: TopicSpec,
-                                    profile: Any, key: tuple[str, str]) -> Any:
-        """발행자 생성 — 구독과 동일한 이벤트 축 점진 강등(§4.6.1).
-        LivelinessLost는 의도적으로 미등록: command liveliness는 AUTOMATIC
-        고정이라 lost == IPE 프로세스 정지와 동치다."""
+    def _create_publisher_degrading(
+        self, msg_class: Any, spec: TopicSpec, profile: Any, key: tuple[str, str]
+    ) -> Any:
+        """Register offered deadline and liveliness events on the IPE Writer."""
         publisher_callbacks_cls = _event_callbacks("pub")
 
         def _mk(category: str, severity: str, name: str) -> Callable[[Any], None]:
             def cb(info: Any) -> None:
-                self._event(category, severity,
-                            {"event": name, "interface": spec.interface,
-                             "robot": spec.robot_id, **_qos_event_fields(info)})
+                self._event(
+                    category,
+                    severity,
+                    {
+                        "event": name,
+                        "interface": spec.interface,
+                        "robot": spec.robot_id,
+                        **_qos_event_fields(info),
+                    },
+                )
+
             return cb
 
-        axes = {"incompatible_qos": _mk("commandStatus", "error", "incompatibleQoS"),
-                "deadline": _mk("qosStatus", "warning", "offeredDeadlineMissed"),
-                "incompatible_type": _mk("qosStatus", "warning", "incompatibleType"),
-                "matched": lambda _info: self._mark_qos_dirty(key)}
+        axes = {
+            "incompatible_qos": _mk("commandStatus", "error", "incompatibleQoS"),
+            "deadline": _mk("qosStatus", "warning", "offeredDeadlineMissed"),
+            "liveliness": _mk("qosStatus", "warning", "livelinessLost"),
+            "incompatible_type": _mk("qosStatus", "warning", "incompatibleType"),
+            "matched": lambda _info: self._mark_qos_dirty(key),
+        }
         axes, unsupported = _supported_axes(publisher_callbacks_cls, axes)
         for axis in unsupported:
             self._report_unsupported_event_axis("publisher", axis)
         while axes:
             try:
                 return self.node.create_publisher(
-                    msg_class, spec.interface, profile,
-                    event_callbacks=publisher_callbacks_cls(**axes))
+                    msg_class,
+                    spec.interface,
+                    profile,
+                    event_callbacks=publisher_callbacks_cls(**axes),
+                )
             except Exception as e:
                 if "UnsupportedEventType" not in type(e).__name__:
                     break
@@ -775,17 +863,79 @@ class GenericROS2Adapter:
         st = self.commands.get(key)
         if st is None:
             return False
-        fields = from_canonical(canonical, st.msg_class)   # 잘못된 입력이면 TranscodeError
+        fields = from_canonical(canonical, st.msg_class)  # 잘못된 입력이면 TranscodeError
         msg = st.msg_class()
         from rosidl_runtime_py.set_message import set_message_fields
+
         set_message_fields(msg, fields)
         st.publisher.publish(msg)
+        if st.applied_qos.liveliness == "MANUAL_BY_TOPIC":
+            st.publisher.assert_liveliness()
         now = time.monotonic()
         st.last_publish_mono = now
         st.watchdog_fired = False
         if spec.direction == "both":
             st.recent_hashes.append((self._payload_hash(parse_message(msg)), now))
         return True
+
+    def track_command_ack(self, spec: TopicSpec, command_id: str, timeout_ms: int = 5000) -> None:
+        """Track DDS receipt separately from publish and robot execution success."""
+        st = self.commands.get((spec.robot_id, spec.interface))
+        if st is None or st.applied_qos.reliability != "RELIABLE":
+            return
+        st.pending_acks.append(
+            (
+                command_id,
+                time.monotonic() + timeout_ms / 1000.0,
+                st.publisher.get_subscription_count() > 0,
+            )
+        )
+
+    def _poll_command_acks(self, st: _CommandState, now: float) -> None:
+        if not st.pending_acks:
+            return
+        from rclpy.duration import Duration
+
+        try:
+            acked = st.publisher.wait_for_all_acked(Duration(nanoseconds=0))
+            matched = st.publisher.get_subscription_count() > 0
+        except Exception as exc:
+            for command_id, _, _ in st.pending_acks:
+                self._event(
+                    "commandStatus",
+                    "warning",
+                    {
+                        "event": "ddsAckUnsupported",
+                        "commandId": command_id,
+                        "robot": st.spec.robot_id,
+                        "interface": st.spec.interface,
+                        "detail": str(exc),
+                    },
+                )
+            st.pending_acks.clear()
+            return
+        pending = []
+        for command_id, deadline, had_reader in st.pending_acks:
+            confirmed = acked and matched and had_reader
+            if confirmed or now >= deadline:
+                self._event(
+                    "commandStatus",
+                    "info" if confirmed else "warning",
+                    {
+                        "event": "ddsAcknowledged" if confirmed else "ddsAckTimeout",
+                        "commandId": command_id,
+                        "robot": st.spec.robot_id,
+                        "interface": st.spec.interface,
+                        "scope": "matchedDDSReaders",
+                        "readerMatchedAtPublish": had_reader,
+                        "readerMatchedNow": matched,
+                        "allReadersAcknowledged": acked,
+                        "robotExecutionConfirmed": False,
+                    },
+                )
+            else:
+                pending.append((command_id, deadline, had_reader))
+        st.pending_acks = pending
 
     def validate_command(self, spec: TopicSpec, canonical: dict[str, Any]) -> None:
         """Validate a command payload without creating or publishing a ROS message."""
@@ -802,6 +952,7 @@ class GenericROS2Adapter:
     def _reentrant_group(self) -> Any:
         if self._reentrant is None:
             from rclpy.callback_groups import ReentrantCallbackGroup
+
             self._reentrant = ReentrantCallbackGroup()
         return self._reentrant
 
@@ -850,6 +1001,7 @@ class GenericROS2Adapter:
         req = srv_class.Request()
         fields = from_canonical(canonical_request, srv_class.Request)
         from rosidl_runtime_py.set_message import set_message_fields
+
         set_message_fields(req, fields)
         fut = entry["client"].call_async(req)
 
@@ -857,7 +1009,7 @@ class GenericROS2Adapter:
             try:
                 resp = f.result()
                 done_cb(parse_message(resp), None)
-            except Exception as e:   # done 콜백은 절대 raise 금지 — 에러로 종료 전달
+            except Exception as e:  # done 콜백은 절대 raise 금지 — 에러로 종료 전달
                 done_cb(None, str(e))
 
         fut.add_done_callback(_done)
@@ -877,6 +1029,7 @@ class GenericROS2Adapter:
         if action_class is None:
             return False
         from rclpy.action import ActionClient
+
         kwargs: dict[str, Any] = {"callback_group": self._reentrant_group()}
         for chan, q in (spec.qos or {}).items():
             kwargs[_ACTION_CHAN_KWARG[chan]] = build_qos_profile(q)
@@ -905,14 +1058,18 @@ class GenericROS2Adapter:
         goal = st.action_class.Goal()
         fields = from_canonical(canonical_goal, st.action_class.Goal)
         from rosidl_runtime_py.set_message import set_message_fields
+
         set_message_fields(goal, fields)
 
         def _feedback(fb_msg: Any) -> None:
             try:
                 on_feedback(goal_id, parse_message(fb_msg.feedback))
             except Exception as e:
-                self._event("actionStatus", "error",
-                            {"event": "feedbackError", "goalId": goal_id, "error": str(e)})
+                self._event(
+                    "actionStatus",
+                    "error",
+                    {"event": "feedbackError", "goalId": goal_id, "error": str(e)},
+                )
 
         st.sent.add(goal_id)
         fut = st.client.send_goal_async(goal, feedback_callback=_feedback)
@@ -923,8 +1080,11 @@ class GenericROS2Adapter:
             except Exception as e:
                 st.sent.discard(goal_id)
                 on_goal_response(goal_id, False)
-                self._event("actionStatus", "error",
-                            {"event": "goalSendFailed", "goalId": goal_id, "error": str(e)})
+                self._event(
+                    "actionStatus",
+                    "error",
+                    {"event": "goalSendFailed", "goalId": goal_id, "error": str(e)},
+                )
                 return
             st.sent.discard(goal_id)
             if not handle.accepted:
@@ -978,9 +1138,11 @@ class GenericROS2Adapter:
                 accepted = len(resp.goals_canceling) > 0
             except Exception:
                 accepted = False
-            self._event("actionStatus", "info" if accepted else "warning",
-                        {"event": "cancelAccepted" if accepted else "cancelRejected",
-                         "goalId": goal_id})
+            self._event(
+                "actionStatus",
+                "info" if accepted else "warning",
+                {"event": "cancelAccepted" if accepted else "cancelRejected", "goalId": goal_id},
+            )
 
         cf.add_done_callback(_cancel_done)
 
@@ -991,21 +1153,43 @@ class GenericROS2Adapter:
     def tick(self) -> None:
         now = time.monotonic()
         for observe_state in self.observes.values():
+            lease = observe_state.applied_qos.liveliness_lease_duration_ms
+            if observe_state.applied_qos.liveliness == "MANUAL_BY_TOPIC" and lease is not None:
+                for writer, (last, source, alive) in list(observe_state.writer_activity.items()):
+                    if alive is not False and (now - last) * 1000 >= lease:
+                        observe_state.writer_activity[writer] = (last, source, False)
+                        self._event(
+                            "qosStatus",
+                            "warning",
+                            {
+                                "event": "writerActivityLost",
+                                "interface": observe_state.spec.interface,
+                                "robot": observe_state.spec.robot_id,
+                                "writer": writer,
+                                "monitor": "topicActivityApproximation",
+                                "leaseDurationMs": lease,
+                                "sourceTimestamp": source,
+                            },
+                        )
             thr = observe_state.spec.stale_after_ms
-            if (not thr or observe_state.stale_flagged
-                    or observe_state.last_arrival_mono is None):
+            if not thr or observe_state.stale_flagged or observe_state.last_arrival_mono is None:
                 continue
             if (now - observe_state.last_arrival_mono) * 1000.0 > thr:
                 observe_state.stale_flagged = True
-                self._event("topicHealth", "warning",
-                            {"event": "staleTopic",
-                             "interface": observe_state.spec.interface,
-                             "robot": observe_state.spec.robot_id,
-                             "stale_after_ms": thr})
+                self._event(
+                    "topicHealth",
+                    "warning",
+                    {
+                        "event": "staleTopic",
+                        "interface": observe_state.spec.interface,
+                        "robot": observe_state.spec.robot_id,
+                        "stale_after_ms": thr,
+                    },
+                )
         for command_state in self.commands.values():
+            self._poll_command_acks(command_state, now)
             safety = command_state.spec.command
-            if (not safety or not safety.watchdog_ms
-                    or command_state.last_publish_mono is None):
+            if not safety or not safety.watchdog_ms or command_state.last_publish_mono is None:
                 continue
             if command_state.watchdog_fired:
                 continue
@@ -1013,16 +1197,26 @@ class GenericROS2Adapter:
                 command_state.watchdog_fired = True
                 try:
                     command_state.publisher.publish(command_state.msg_class())
-                    self._event("commandStatus", "warning",
-                                {"event": "watchdogStop",
-                                 "interface": command_state.spec.interface,
-                                 "robot": command_state.spec.robot_id})
+                    self._event(
+                        "commandStatus",
+                        "warning",
+                        {
+                            "event": "watchdogStop",
+                            "interface": command_state.spec.interface,
+                            "robot": command_state.spec.robot_id,
+                        },
+                    )
                 except Exception as e:
-                    self._event("commandStatus", "error",
-                                {"event": "watchdogStopFailed",
-                                 "interface": command_state.spec.interface,
-                                 "robot": command_state.spec.robot_id,
-                                 "error": str(e)})
+                    self._event(
+                        "commandStatus",
+                        "error",
+                        {
+                            "event": "watchdogStopFailed",
+                            "interface": command_state.spec.interface,
+                            "robot": command_state.spec.robot_id,
+                            "error": str(e),
+                        },
+                    )
 
     def publish_safety_stops(self) -> None:
         """종료 2단계: 워치독이 걸린 모든 커맨드에 정지 페이로드 발행."""
@@ -1036,7 +1230,14 @@ class GenericROS2Adapter:
     def _event(self, category: str, severity: str, payload: dict[str, Any]) -> None:
         if category == "qosStatus":
             # 플래핑 링크에서 CIN 폭주 방지 — 인터페이스/이벤트당 최소 간격
-            k = (str(payload.get("interface")), str(payload.get("event")))
+            k = (
+                str(payload.get("robot")),
+                str(payload.get("interface")),
+                str(payload.get("event")),
+                str(payload.get("writer", "")),
+                str(payload.get("alive_count", "")),
+                str(payload.get("not_alive_count", "")),
+            )
             now = time.monotonic()
             last = self._qos_event_last.get(k)
             if last is not None and now - last < self.qos_event_coalesce_sec:

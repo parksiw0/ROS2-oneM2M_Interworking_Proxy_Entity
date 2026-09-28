@@ -8,6 +8,7 @@ ingest_ts로만 클럭한다(§16.4) — 메시지 내장 타임스탬프는 절
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -66,6 +67,7 @@ class Op:
     anomalous: bool = False  # escalate된 이상값 — 호출자가 이벤트를 낸다(§7.4)
     et: str | None = None
     expires_at: float | None = None
+    reliable: bool = False
 
 
 SamplingGate = MinIntervalGate  # 샘플링 = 키별 최소 간격 게이트의 별칭
@@ -144,7 +146,29 @@ class Pipeline:
                 "isAnomaly": anomalous,
             }
         content, oversized = self._guard_size(content)
-        expires_at = sample_expiry(spec.qos_for("observe"), ir["ingest_ts"])
+        qos = ir.get("metadata", {}).get("applied_qos") or spec.qos_for("observe")
+        if "lifespan_ms" not in spec.qos_explicit_fields:
+            from dataclasses import replace
+
+            qos = replace(
+                qos, lifespan_ms=ir.get("metadata", {}).get("writer_lifespan_ms", qos.lifespan_ms)
+            )
+        # DDS source timestamp uses wall time; header.stamp may use simulation time.
+        source_time = ir.get("metadata", {}).get("dds_source_ts")
+        basis = (
+            source_time if isinstance(source_time, (int, float)) and 0 < source_time <= now else now
+        )
+        expires_at = sample_expiry(qos, basis)
+        if expires_at is not None and expires_at <= now:
+            return []
+        reliable = qos.reliability == "RELIABLE"
+        sample_id = uuid.uuid4().hex
+        content["sampleId"] = sample_id
+        if expires_at is not None:
+            content["expiresAt"] = expires_at
+            content["expirationBasis"] = (
+                "ddsSourceTimestamp" if basis == source_time else "ipeReceiveTime"
+            )
         expiration_time = (
             epoch_to_onem2m_ts(expires_at, self.cse_timezone) if expires_at is not None else None
         )
@@ -170,6 +194,8 @@ class Pipeline:
                             queue_class=QUEUE_TERMINAL if escalated else QUEUE_OBSERVE_LATEST,
                             oversized=oversized,
                             anomalous=escalated,
+                            expires_at=expires_at,
+                            reliable=reliable,
                         )
                     )
                 continue
@@ -190,6 +216,8 @@ class Pipeline:
                     anomalous=escalated,
                     et=expiration_time,
                     expires_at=expires_at,
+                    rn=f"sample_{sample_id}",
+                    reliable=reliable,
                 )
             )
         return ops

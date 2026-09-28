@@ -5,7 +5,7 @@ from __future__ import annotations
 from ipe.qos._shared import guard_duration, offered_duration, requested_duration
 
 NAME = "DEADLINE"
-SCHEMA = {"deadline_ms": {"type": "integer", "min": 0}}
+SCHEMA = {"deadline_ms": {"type": "integer", "min": 1}}
 DEFAULT_MAPPING = {"kind": "BEHAVIOR", "handler": "deadlineMonitor"}
 
 

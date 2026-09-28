@@ -8,6 +8,7 @@ import math
 import queue
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
@@ -91,6 +92,7 @@ def decode_operation(payload: str, queue_class: str, legacy_key: str | None) -> 
         expires_at=expires_at,
         oversized=data.get("oversized", False),
         anomalous=data.get("anomalous", False),
+        reliable=data.get("reliable", False),
     )
 
 
@@ -235,7 +237,11 @@ class OutboundProcessor:
             ):
                 self._budget_dropped += 1
                 continue
-            if not self.queue.put(op, op.queue_class) and op.queue_class == CLASS_TERMINAL:
+            if op.reliable:
+                # Do not coalesce selected RELIABLE samples, even in the latest view.
+                op.queue_class = CLASS_OBSERVE_BULK
+                self._spool_op(op)
+            elif not self.queue.put(op, op.queue_class) and op.queue_class == CLASS_TERMINAL:
                 self._spool_op(op)
 
     def _anomaly_event(self, op: Any) -> None:
@@ -258,12 +264,16 @@ class OutboundProcessor:
         )
 
     def _spool_op(self, op: Op) -> None:
-        self.state.spool_put(
+        if op.kind == "create_cin" and op.rn is None:
+            op.rn = "event_" + uuid.uuid4().hex
+        dropped = self.state.spool_put(
             op.queue_class,
             f"{op.robot_id}:{op.interface}:{op.view}",
             encode_operation(op),
             time.time(),
         )
+        if dropped:
+            log.error("deliveryCapacityExceeded: evicted %d pending operation(s)", dropped)
         self._spool_pending.set()
 
     def _mark_cse_unavailable(self) -> None:
@@ -303,7 +313,8 @@ class OutboundProcessor:
                 log.exception("outbound worker iteration failed (isolated)")
 
     def _send_with_retry(self, op: Op, retries: int, base_ms: int, ops: Any) -> None:
-        if not self._deliver(op, retries, base_ms, ops) and op.queue_class == CLASS_TERMINAL:
+        attempts = retries if op.reliable or op.queue_class == CLASS_TERMINAL else 0
+        if not self._deliver(op, attempts, base_ms, ops) and op.queue_class == CLASS_TERMINAL:
             self._spool_op(op)
 
     def _deliver(self, op: Op, retries: int, base_ms: int, ops: Any) -> bool:
@@ -354,7 +365,7 @@ class OutboundProcessor:
 
     def _drain_spool(self, ops: Any) -> None:
         try:
-            for row in self.state.spool_list(limit=20):
+            for row in self.state.spool_list(limit=128):
                 if self._stop.is_set():
                     return
                 try:
@@ -401,5 +412,7 @@ class OutboundProcessor:
         )
 
     def put_terminal(self, op: Op) -> None:
+        if op.kind == "create_cin" and op.rn is None:
+            op.rn = "event_" + uuid.uuid4().hex
         if not self.queue.put(op, CLASS_TERMINAL):
             self._spool_op(op)

@@ -11,7 +11,7 @@ FIELD = "liveliness"
 STRENGTH = {"AUTOMATIC": 0, "MANUAL_BY_TOPIC": 1}
 SCHEMA: dict[str, dict[str, Any]] = {
     FIELD: {"type": "string", "allowed": list(STRENGTH)},
-    "liveliness_lease_duration_ms": {"type": "integer", "min": 0},
+    "liveliness_lease_duration_ms": {"type": "integer", "min": 1},
 }
 DEFAULT_MAPPING = {"kind": "BEHAVIOR", "handler": "livelinessMonitor"}
 
@@ -39,7 +39,9 @@ def value(spec):
     }
 
 
-def mapping():
+def mapping(spec=None, direction="observe"):
+    if spec is not None and spec.liveliness == "MANUAL_BY_TOPIC" and direction == "observe":
+        return {"handler": "topicActivityApproximation", "result": "APPROXIMATED"}
     return {"handler": "ros2EndpointEvent", "result": "APPLIED_AT_ROS2_ENDPOINT"}
 
 

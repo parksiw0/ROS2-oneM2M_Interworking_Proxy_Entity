@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 NAME = "LIFESPAN"
-SCHEMA = {"lifespan_ms": {"type": "integer", "min": 0}}
+SCHEMA = {"lifespan_ms": {"type": "integer", "min": 1}}
 DEFAULT_MAPPING = {
     "kind": "RESOURCE",
     "resourceType": "contentInstance",

@@ -42,9 +42,22 @@ class CommandDispatchManager:
         payload: dict[str, Any],
         cin_ct_epoch: float | None,
         ingest_monotonic: float,
+        *,
+        cin_expires_at: float | None = None,
+        expiration_present: bool = False,
     ) -> CommandOutcome:
         if not spec.access_enabled:
             return CommandOutcome(False, "accessDenied", "access.enabled is false")
+
+        if expiration_present and cin_expires_at is None:
+            return CommandOutcome(False, "expired", "CIN et unparseable")
+        if cin_expires_at is not None and time.time() >= cin_expires_at:
+            return CommandOutcome(False, "expired", "CIN et reached before ROS publish")
+        lifespan_ms = spec.qos_for("command").lifespan_ms
+        if lifespan_ms is not None and (
+            cin_ct_epoch is None or time.time() >= cin_ct_epoch + lifespan_ms / 1000.0
+        ):
+            return CommandOutcome(False, "expired", "command lifespan elapsed")
 
         safety = spec.command
         max_age_ms = safety.max_age_ms if safety else 5000
@@ -61,7 +74,9 @@ class CommandDispatchManager:
         if max_age_ms > 0:
             queued_ms = (time.monotonic() - ingest_monotonic) * 1000.0
             if queued_ms > max_age_ms:
-                return CommandOutcome(False, "expired", f"queued {queued_ms:.0f}ms > {max_age_ms}ms")
+                return CommandOutcome(
+                    False, "expired", f"queued {queued_ms:.0f}ms > {max_age_ms}ms"
+                )
 
         if spec.confirm in ("required", "on_first_use"):
             try:
@@ -83,8 +98,9 @@ class CommandDispatchManager:
             if bucket is None:
                 bucket = self._buckets[key] = TokenBucket(safety.rate_limit_hz, burst=1.0)
             if not bucket.allow():
-                return CommandOutcome(False, "rateLimited",
-                                      f"rate limit {safety.rate_limit_hz}Hz exceeded")
+                return CommandOutcome(
+                    False, "rateLimited", f"rate limit {safety.rate_limit_hz}Hz exceeded"
+                )
 
         clamped: dict[str, Any] = {}
         if safety and safety.clamp:

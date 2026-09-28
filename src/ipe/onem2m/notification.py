@@ -31,9 +31,10 @@ class Notification:
     cin_ct: str | None
     con: dict[str, Any] | None
     raw: dict[str, Any]
-    fcnt_key: str | None = None          # 특화 rep 루트 키, 예 "ros:tqos"
+    cin_et: str | None = None
+    fcnt_key: str | None = None  # 특화 rep 루트 키, 예 "ros:tqos"
     fcnt: dict[str, Any] | None = None
-    st: int | None = None                # FCNT stateTag — 멱등 키 재료
+    st: int | None = None  # FCNT stateTag — 멱등 키 재료
 
 
 def _parse_con(con: Any) -> dict[str, Any] | None:
@@ -61,8 +62,9 @@ def parse_notification(body: Any) -> Notification | None:
         return None
     # vrq 감지가 다른 필드 파싱보다 먼저다 — 깨진 nev/rep에도 ack 보장
     if sgn.get("vrq") is True:
-        return Notification(vrq=True, sur=None, net=None, cr=None,
-                            cin_ri=None, cin_ct=None, con=None, raw=body)
+        return Notification(
+            vrq=True, sur=None, net=None, cr=None, cin_ri=None, cin_ct=None, con=None, raw=body
+        )
     nev = sgn.get("nev")
     if not isinstance(nev, dict):
         nev = {}
@@ -79,6 +81,7 @@ def parse_notification(body: Any) -> Notification | None:
         cr=sgn.get("cr"),
         cin_ri=cin.get("ri"),
         cin_ct=cin.get("ct"),
+        cin_et=cin.get("et"),
         con=_parse_con(cin.get("con")),
         raw=body,
         fcnt_key=fcnt_key,

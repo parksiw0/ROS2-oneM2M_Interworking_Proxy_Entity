@@ -29,5 +29,7 @@ def value(spec):
     return spec.reliability
 
 
-def mapping():
+def mapping(spec=None):
+    if spec is not None and spec.reliability == "BEST_EFFORT":
+        return {"handler": "singleAttempt", "result": "NO_ADDITIONAL_MAPPING"}
     return {"handler": "ros2EndpointAndOneM2MRetry", "result": "APPROXIMATED"}

@@ -305,8 +305,7 @@ class BindingManager:
         catchup_inputs: dict[str, str] = {}
         for path_key, r in result.routes.items():
             routes[path_key] = Route(r["kind"], r["robot_id"], r["interface"], dict(r))
-            if r["kind"] != "qos_update":
-                catchup_inputs[path_key] = r["input_cnt_path"]
+            catchup_inputs[path_key] = r["input_cnt_path"]
             if self.registry.rc.cse.protocol == "mqtt":
                 # MQTT NOTIFY는 sur(SUB 구조 경로)로 라우팅
                 cnt = r["input_cnt_path"].rstrip("/")
@@ -314,7 +313,14 @@ class BindingManager:
                 if r.get("sub_ri"):
                     aliases[r["sub_ri"]] = path_key
         self.registry.routes.replace(routes, aliases)
-        self.inbound.catchup.replace(catchup_inputs)
+        volatile = set()
+        for path_key, route in routes.items():
+            if route.kind == "command":
+                spec = self.registry.specs_by_key.get(("command", route.robot_id, route.interface))
+                if spec is not None and spec.qos_for("command").durability == "VOLATILE":
+                    volatile.add(path_key)
+        self.inbound.catchup.timezone = self.registry.rc.cse.timezone
+        self.inbound.catchup.replace(catchup_inputs, volatile)
         self.finish_staging()
 
     def bind_all(self) -> bool:
@@ -388,7 +394,7 @@ class BindingManager:
                 key = ("command", spec.robot_id, spec.interface)
                 self.registry.specs_by_key[key] = spec
                 self.inbound.publish_contract(key, spec)
-            self.status.publish_qos(only_key=(spec.robot_id, spec.interface))
+            self.status.apply_qos_mapping(only_key=(spec.robot_id, spec.interface))
 
     def _activate_plan(self, pending: PendingBindingPlan) -> None:
         """S10 make-before-break: bind additions, swap generation, remove old."""
@@ -440,7 +446,7 @@ class BindingManager:
                 "command" if key[0] == "topic" and spec.direction in ("command", "both") else key[0]
             )
             self.inbound.publish_contract((runtime_kind, spec.robot_id, spec.interface), spec)
-        self.status.publish_qos()
+        self.status.apply_qos_mapping()
         if pending.removals:
             self._jobs.put(("remove_interfaces", pending.removals))
         self._jobs.put(("catchup", "binding-generation"))
@@ -580,7 +586,6 @@ class BindingManager:
             log.warning("discovery re-resolve failed: %s", e)
             return
         self.inbound.apply_saved_control_approvals(new_rc)
-        self.inbound.apply_saved_qos_overrides(new_rc)
         self.defer_unloadable_types(new_rc)
         self._churn_track(snap)
 
@@ -654,7 +659,7 @@ class BindingManager:
             log.warning("discovery snapshot failed: %s", e)
             return
         if changed:
-            self.status.publish_qos()
+            self.status.apply_qos_mapping()
         self._jobs.put(("reconcile_discovery", snap))
 
     def _churn_track(self, snap: dict[str, Any]) -> None:

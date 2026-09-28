@@ -108,6 +108,12 @@ class OneM2MHTTPClient:
         return data
 
     def _parse(self, r: requests.Response) -> OneM2MResponse:
+        request = getattr(r, "request", None)
+        request_id = request.headers.get("X-M2M-RI") if request is not None else None
+        if request_id is not None and r.headers.get("X-M2M-RI") != request_id:
+            raise TransportError("oneM2M response Request Identifier does not match request")
+        if 200 <= r.status_code < 300 and _parse_rsc(r.headers) is None:
+            raise TransportError("oneM2M success response lacks a valid Response Status Code")
         body: Any = None
         if r.text:
             try:

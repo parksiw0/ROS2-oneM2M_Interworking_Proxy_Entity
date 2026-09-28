@@ -114,7 +114,7 @@ class OneM2MResponse:
 
     @property
     def ok(self) -> bool:
-        return 200 <= self.status < 300 and (self.rsc is None or self.rsc < 4000)
+        return 200 <= self.status < 300 and (self.rsc is None or 2000 <= self.rsc < 3000)
 
 
 def classify(resp_or_exc: OneM2MResponse | BaseException) -> Classification:
@@ -199,8 +199,15 @@ def backoff_delays(
 
 # rsc -> HTTP 등가. MQTT엔 HTTP status가 없어 ResourceOps의 201/409 분기용으로 합성.
 _RSC_TO_HTTP = {
-    2000: 200, 2001: 201, 2002: 200, 2004: 200,
-    4000: 400, 4004: 404, 4102: 400, 4103: 403, 4105: 409,
+    2000: 200,
+    2001: 201,
+    2002: 200,
+    2004: 200,
+    4000: 400,
+    4004: 404,
+    4102: 400,
+    4103: 403,
+    4105: 409,
     5207: 500,
 }
 
@@ -260,8 +267,11 @@ def make_onem2m_client(rc: ResolvedConfig, origin: str) -> OneM2MClient:
         from ipe.onem2m.http_client import OneM2MHTTPClient
 
         return OneM2MHTTPClient(
-            rc.cse.endpoint, origin=origin, rvi=rc.cse.rvi,
-            timeout=rc.cse.http_timeout_sec, max_payload=rc.cse.http_max_payload,
+            rc.cse.endpoint,
+            origin=origin,
+            rvi=rc.cse.rvi,
+            timeout=rc.cse.http_timeout_sec,
+            max_payload=rc.cse.http_max_payload,
         )
     if proto == "mqtt":
         try:
@@ -269,62 +279,61 @@ def make_onem2m_client(rc: ResolvedConfig, origin: str) -> OneM2MClient:
         except ImportError as e:  # paho 미설치
             raise RuntimeError(
                 "cse.protocol is 'mqtt' but the MQTT binding is unavailable "
-                "(install the optional dependency: pip install \"ipe[mqtt]\" "
-                "or \"paho-mqtt>=2.1\")"
+                '(install the optional dependency: pip install "ipe[mqtt]" '
+                'or "paho-mqtt>=2.1")'
             ) from e
         mqtt = rc.cse.mqtt
         if mqtt is None:
             raise ValueError("cse.mqtt is required when cse.protocol is mqtt")
-        return OneM2MMQTTClient(mqtt, rc.cse.cse_id, rc.cse.cse_base,
-                                origin=origin, rvi=rc.cse.rvi)
+        return OneM2MMQTTClient(mqtt, rc.cse.cse_id, rc.cse.cse_base, origin=origin, rvi=rc.cse.rvi)
     raise ValueError(f"unknown cse.protocol {proto!r} (expected 'http' or 'mqtt')")
 
 
 # Transport configuration shared by HTTP and MQTT clients.
 CSE_SETTINGS_FIELD = {
-        "type": "dict",
-        "required": True,
-        "schema": {
-            # endpoint는 http에서만 필수 — 교차검증은 loader._check_cse_protocol.
-            "endpoint": {"type": "string", "required": False, "regex": r"^https?://.+"},
-            "cse_base": {"type": "string", "required": True, "empty": False},
-            # oneM2M 표준 UTC 또는 tinyIoT가 사용하는 CSE 로컬 ct 해석 기준.
-            "timezone": {"type": "string", "empty": False, "default": "local"},
-            "ae_name": {"type": "string", "required": True, "empty": False},
-            "protocol": {"type": "string", "allowed": ["http", "mqtt"], "default": "http"},
-            # MQTT 토픽 receiver 세그먼트(CSE-ID / CSE_BASE_RI). cse_base(CSE 리소스
-            # 이름)와 다를 수 있어 별도 필드 — mqtt에서 필수(loader 교차검증).
-            "cse_id": {"type": "string", "required": False},
-            "origin": {"type": "string", "default": "CAdmin"},
-            "rvi": {"type": "string", "default": "3"},
-            "http_timeout_sec": {"type": ["integer", "float"], "min": 0.001, "default": 5.0},
-            "http_max_payload": {"type": "integer", "min": 1, "default": 65536},
-            "poa": {"type": "string", "required": False},
-            # MQTT 바인딩 설정 (protocol: mqtt 일 때만 사용)
-            "mqtt": {
-                "type": "dict",
-                "required": False,
-                "schema": {
-                    "host": {"type": "string", "default": "127.0.0.1"},
-                    "port": {"type": "integer", "min": 1, "max": 65535, "default": 1883},
-                    "client_id": {"type": "string", "default": "ros2-ipe"},
-                    "keepalive": {"type": "integer", "min": 1, "default": 60},
-                    "qos": {"type": "integer", "allowed": [0, 1, 2], "default": 1},
-                    "clean_session": {"type": "boolean", "default": False},
-                    "topic_prefix": {"type": "string", "default": ""},
-                    "response_timeout_ms": {"type": "integer", "min": 1, "default": 5000},
-                    "connect_timeout_ms": {"type": "integer", "min": 1, "default": 10000},
-                    # tinyIoT MAX_PAYLOAD_SIZE 와 동일 기본값
-                    "max_payload": {"type": "integer", "min": 1, "default": 65536},
-                    "tls": {"type": "boolean", "default": False},
-                    "tls_ca": {"type": "string", "required": False, "nullable": True},
-                    "tls_cert": {"type": "string", "required": False, "nullable": True},
-                    "tls_key": {"type": "string", "required": False, "nullable": True},
-                    "tls_insecure": {"type": "boolean", "default": False},
-                    "username": {"type": "string", "required": False, "nullable": True},
-                    "password": {"type": "string", "required": False, "nullable": True},
-                },
-                "default": {},
+    "type": "dict",
+    "required": True,
+    "schema": {
+        # endpoint는 http에서만 필수 — 교차검증은 loader._check_cse_protocol.
+        "endpoint": {"type": "string", "required": False, "regex": r"^https?://.+"},
+        "cse_base": {"type": "string", "required": True, "empty": False},
+        # oneM2M 표준 UTC 또는 tinyIoT가 사용하는 CSE 로컬 ct 해석 기준.
+        "timezone": {"type": "string", "empty": False, "default": "local"},
+        "ae_name": {"type": "string", "required": True, "empty": False},
+        "protocol": {"type": "string", "allowed": ["http", "mqtt"], "default": "http"},
+        # MQTT 토픽 receiver 세그먼트(CSE-ID / CSE_BASE_RI). cse_base(CSE 리소스
+        # 이름)와 다를 수 있어 별도 필드 — mqtt에서 필수(loader 교차검증).
+        "cse_id": {"type": "string", "required": False},
+        "origin": {"type": "string", "default": "CAdmin"},
+        "rvi": {"type": "string", "default": "3"},
+        "http_timeout_sec": {"type": ["integer", "float"], "min": 0.001, "default": 5.0},
+        "http_max_payload": {"type": "integer", "min": 1, "default": 65536},
+        "poa": {"type": "string", "required": False},
+        # MQTT 바인딩 설정 (protocol: mqtt 일 때만 사용)
+        "mqtt": {
+            "type": "dict",
+            "required": False,
+            "schema": {
+                "host": {"type": "string", "default": "127.0.0.1"},
+                "port": {"type": "integer", "min": 1, "max": 65535, "default": 1883},
+                "client_id": {"type": "string", "default": "ros2-ipe"},
+                "keepalive": {"type": "integer", "min": 1, "default": 60},
+                "qos": {"type": "integer", "allowed": [0, 1, 2], "default": 1},
+                "clean_session": {"type": "boolean", "default": False},
+                "topic_prefix": {"type": "string", "default": ""},
+                "response_timeout_ms": {"type": "integer", "min": 1, "default": 5000},
+                "connect_timeout_ms": {"type": "integer", "min": 1, "default": 10000},
+                # tinyIoT MAX_PAYLOAD_SIZE 와 동일 기본값
+                "max_payload": {"type": "integer", "min": 1, "default": 65536},
+                "tls": {"type": "boolean", "default": False},
+                "tls_ca": {"type": "string", "required": False, "nullable": True},
+                "tls_cert": {"type": "string", "required": False, "nullable": True},
+                "tls_key": {"type": "string", "required": False, "nullable": True},
+                "tls_insecure": {"type": "boolean", "default": False},
+                "username": {"type": "string", "required": False, "nullable": True},
+                "password": {"type": "string", "required": False, "nullable": True},
             },
+            "default": {},
         },
-    }
+    },
+}

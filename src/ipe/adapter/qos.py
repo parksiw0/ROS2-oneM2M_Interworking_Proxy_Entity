@@ -7,13 +7,17 @@ from typing import Any
 from ipe.qos.models import QoSSpec
 
 
-def build_qos_profile(spec: QoSSpec):
+def build_qos_profile(spec: QoSSpec, *, activity_monitor: bool = False):
     """8개 속성이 전부 결정된 rclpy QoSProfile을 만든다.
 
     enum 축과 history/depth는 항상 명시한다 — kwargs를 일부만 주면 rclpy가
     임의 기본값을 채운다. duration 축은 spec 값이 None이면 생략하며,
     생략된 kwarg == Infinite.
     """
+    if activity_monitor and spec.liveliness == "MANUAL_BY_TOPIC":
+        from dataclasses import replace
+
+        spec = replace(spec, liveliness="AUTOMATIC", liveliness_lease_duration_ms=None)
     from rclpy.duration import Duration
     from rclpy.qos import (
         DurabilityPolicy,

@@ -21,8 +21,6 @@ CORRELATION_FIELDS: dict[str, str] = {
     "action_goal": "goalId",
     "cancel": "goalId",
     "decision": "proposalId",
-    "qos_update": "st",
-    "qos_policy": "requestId",
 }
 
 
@@ -32,13 +30,14 @@ class InboundEvent:
     robot_id: str
     interface: str
     correlation_id: str | None
-    event_id: str | None             # CIN ri — processedEventId
-    payload: dict[str, Any] | None   # CIN con
-    ct: str | None                   # CIN ct — catch-up 마커 입력
-    ingest_monotonic: float | None = None   # 수락 시각(단조) — dispatch 신선도 게이트 입력
-    dedup_corr: str | None = None            # admission이 실제 사용한 멱등 키(드레인과 일치 필수)
-    spec: Any = None                          # _bind_* 내부 이벤트의 운반체
-    meta: dict[str, Any] | None = None        # Route.meta 사본 (qos_update: direction)
+    event_id: str | None  # CIN ri — processedEventId
+    payload: dict[str, Any] | None  # CIN con
+    ct: str | None  # CIN ct — catch-up 마커 입력
+    et: str | None = None
+    ingest_monotonic: float | None = None  # 수락 시각(단조) — dispatch 신선도 게이트 입력
+    dedup_corr: str | None = None  # admission이 실제 사용한 멱등 키(드레인과 일치 필수)
+    spec: Any = None  # _bind_* 내부 이벤트의 운반체
+    meta: dict[str, Any] | None = None  # Route.meta 사본 (qos_update: direction)
 
 
 @dataclass
@@ -62,8 +61,14 @@ class RouteTable:
         self._by_sur: dict[str, str] = {}
         self._lock = threading.Lock()
 
-    def add(self, path_key: str, kind: str, robot_id: str, interface: str,
-            meta: dict[str, Any] | None = None) -> None:
+    def add(
+        self,
+        path_key: str,
+        kind: str,
+        robot_id: str,
+        interface: str,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
         if kind not in CORRELATION_FIELDS:
             raise ValueError(f"unknown route kind: {kind!r}")
         with self._lock:
@@ -118,16 +123,6 @@ class RouteTable:
             r = self._routes.get(path_key)
         if r is None:
             return None
-        if r.kind == "qos_update":
-            if notif.fcnt is None:
-                return None   # 특화 rep가 아닌 NOTIFY(예: 검증)는 소비하지 않는다
-            event_id = (f"{notif.sur or path_key}:st={notif.st}"
-                        if notif.st is not None else notif.cin_ri)
-            return InboundEvent(
-                kind=r.kind, robot_id=r.robot_id, interface=r.interface,
-                correlation_id=None, event_id=event_id, payload=notif.fcnt,
-                ct=None, meta=dict(r.meta),
-            )
         corr = None
         if notif.con is not None:
             corr = notif.con.get(CORRELATION_FIELDS[r.kind])
@@ -139,5 +134,6 @@ class RouteTable:
             event_id=notif.cin_ri,
             payload=notif.con,
             ct=notif.cin_ct,
+            et=notif.cin_et,
             meta=dict(r.meta) if r.meta else None,
         )

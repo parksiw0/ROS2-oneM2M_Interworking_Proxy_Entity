@@ -10,7 +10,7 @@ from ipe.qos import durability as drb
 from ipe.qos import history, lifespan
 from ipe.qos import liveliness as liv
 from ipe.qos import reliability as rlb
-from ipe.qos._shared import _dedupe
+from ipe.qos._shared import _dedupe, _policy_name
 from ipe.qos.models import QoSSpec
 
 
@@ -40,14 +40,24 @@ def reconcile_observe(
         # 이 이벤트가 유일한 가시성이다.
         events.append("latchedDowngraded")
 
-    fields = explicit_fields or frozenset()
-    deadline_ms = ddl.observe(offered, configured.deadline_ms, "deadline_ms" in fields)
+    deadline_ms = ddl.observe(offered, configured.deadline_ms, explicit("deadline_ms"))
     lease_ms = liv.observe_lease(
-        offered, configured.liveliness_lease_duration_ms, "liveliness_lease_duration_ms" in fields
+        offered, configured.liveliness_lease_duration_ms, explicit("liveliness_lease_duration_ms")
     )
 
+    history_kind, depth = configured.history, configured.depth
+    if not explicit("history"):
+        kinds = {_policy_name(peer.history) for peer in offered} & {"KEEP_ALL", "KEEP_LAST"}
+        if kinds:
+            history_kind = "KEEP_ALL" if "KEEP_ALL" in kinds else "KEEP_LAST"
+    if not explicit("depth"):
+        depths = [peer.depth for peer in offered if getattr(peer, "depth", 0) > 0]
+        if depths:
+            depth = max(depths)
     spec = replace(
         configured,
+        history=history_kind,
+        depth=depth,
         reliability=reliability,
         durability=durability,
         liveliness=liveliness,
@@ -87,6 +97,8 @@ def strictness_guard(spec, offered, mode):
         return spec, []
     demoted, events = spec, []
     for policy in (rlb, drb, liv):
+        if policy is liv and spec.liveliness == "MANUAL_BY_TOPIC":
+            continue
         selected, strict = policy.guard(offered, getattr(spec, policy.FIELD))
         if strict:
             events.append("strict" + policy.FIELD.title())
@@ -95,7 +107,11 @@ def strictness_guard(spec, offered, mode):
     if strict:
         events.append("strictDeadline")
         demoted = replace(demoted, deadline_ms=value)
-    value, strict = liv.guard_lease(offered, spec.liveliness_lease_duration_ms)
+    value, strict = (
+        (spec.liveliness_lease_duration_ms, False)
+        if spec.liveliness == "MANUAL_BY_TOPIC"
+        else liv.guard_lease(offered, spec.liveliness_lease_duration_ms)
+    )
     if strict:
         events.append("strictLease")
         demoted = replace(demoted, liveliness_lease_duration_ms=value)
@@ -109,10 +125,10 @@ def topic_mapping(
     keep_all_limit: int,
 ) -> dict[str, dict[str, Any]]:
     return {
-        "RELIABILITY": rlb.mapping(),
-        "DURABILITY": drb.mapping(),
+        "RELIABILITY": rlb.mapping(spec),
+        "DURABILITY": drb.mapping(spec),
         "DEADLINE": ddl.mapping(),
-        "LIVELINESS": liv.mapping(),
+        "LIVELINESS": liv.mapping(spec, direction),
         "HISTORY": history.mapping(spec, direction, paths, keep_all_limit),
         "LIFESPAN": lifespan.mapping(spec, direction, paths),
     }

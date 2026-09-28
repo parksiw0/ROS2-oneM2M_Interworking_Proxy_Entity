@@ -100,8 +100,10 @@ class IPEApp:
         except (Exception, KeyboardInterrupt) as exc:
             with suppress(Exception):
                 self.lifecycle.set(
-                    IPEState.NOT_READY, self.lifecycle_phase,
-                    health=IPEHealth.FAILED, detail=str(exc),
+                    IPEState.NOT_READY,
+                    self.lifecycle_phase,
+                    health=IPEHealth.FAILED,
+                    detail=str(exc),
                 )
             log.exception("IPE startup or execution failed")
             return self._abort_bootstrap()
@@ -148,7 +150,6 @@ class IPEApp:
             # S4: graph snapshot이 인터페이스 목록의 단일 권위다.
             resolved = resolve(rc.raw, discovered=discovered.snapshot)
             self.inbound.apply_saved_control_approvals(resolved)
-            self.inbound.apply_saved_qos_overrides(resolved)
             self.bindings.defer_unloadable_types(resolved)
             self.registry.rc = resolved
             self.provisioner.rc = resolved
@@ -179,18 +180,6 @@ class IPEApp:
             for fb in result.fallbacks:
                 self.outbound.emit_event(
                     "provisioningStatus", "warning", {"event": "fcntFallback", "detail": fb}
-                )
-            for f in result.qos_fcnt_failed:
-                self.outbound.emit_event(
-                    "provisioningStatus",
-                    "warning",
-                    {
-                        "event": "qosFcntUnavailable",
-                        "robot": f["robot"],
-                        "interface": f["interface"],
-                        "direction": f["direction"],
-                        "detail": f["error"],
-                    },
                 )
             self.lifecycle.set(IPEState.PREPARED, IPEPhase.CSE_PROVISIONED)
         except Exception as e:
@@ -224,6 +213,7 @@ class IPEApp:
         self.bindings.publish_deferred_type_support_status()
         self.lifecycle.set(IPEState.PREPARED, IPEPhase.BINDING_READY)
 
+        self.node.create_timer(0.1, self.status.tick)
         self.node.create_timer(1.0, self._tick_1s)
         self.node.create_timer(float(rc.logging.get("heartbeat_sec", 30) or 30), self._heartbeat)
         refresh = float(rc.discovery.get("refresh_sec", 0) or 0)
@@ -275,8 +265,9 @@ class IPEApp:
 
     def _init_ros(self) -> None:
         import rclpy
-        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
+
+        from ipe.adapter.executor import MessageInfoExecutor
 
         rclpy.init()
         try:
@@ -293,7 +284,7 @@ class IPEApp:
             self_echo_window_sec=self.registry.rc.policy.get("self_echo_window_sec", 0.5),
             qos_event_coalesce_sec=self.registry.rc.policy.get("qos_event_coalesce_sec", 5.0),
         )
-        self.executor = SingleThreadedExecutor()
+        self.executor = MessageInfoExecutor()
         self.executor.add_node(self.node)
         guard = self.node.create_guard_condition(self.inbound.drain)
         self.inbound.attach_adapter(self.adapter, guard.trigger)
@@ -305,12 +296,19 @@ class IPEApp:
         steps = [self.bindings.finish_staging]
         if self.server is not None:
             steps.append(self.server.stop)
-        steps.extend([
-            self.bindings.request_stop, self.bindings.join, self.inbound.close,
-            self.outbound.request_stop, self.outbound.join, self.outbound.persist_pending,
-        ])
+        steps.extend(
+            [
+                self.bindings.request_stop,
+                self.bindings.join,
+                self.inbound.close,
+                self.outbound.request_stop,
+                self.outbound.join,
+                self.outbound.persist_pending,
+            ]
+        )
         for resource, method in (
-            (self.adapter, "shutdown"), (self.executor, "shutdown"),
+            (self.adapter, "shutdown"),
+            (self.executor, "shutdown"),
             (self.node, "destroy_node"),
         ):
             if resource is not None:
@@ -362,7 +360,6 @@ class IPEApp:
                 log.exception("transport cleanup failed (continuing)")
 
     def _tick_1s(self) -> None:
-        self.status.tick()
         self.inbound.sweep_timeouts()
 
     def diagnostics(self) -> dict[str, Any]:

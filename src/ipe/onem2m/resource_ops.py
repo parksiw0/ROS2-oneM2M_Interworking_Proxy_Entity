@@ -44,8 +44,8 @@ class CinResult:
     """create_cin의 결과. 예외로 던지지 않는다 — 워커가 response로 실패를
     분류한다(classify(result.response))."""
 
-    created: bool            # 이번 호출에서 201
-    duplicate: bool          # 결정적 rn 재전송이 성공으로 풀린 경우
+    created: bool  # 이번 호출에서 201
+    duplicate: bool  # 결정적 rn 재전송이 성공으로 풀린 경우
     response: OneM2MResponse
 
     @property
@@ -67,13 +67,13 @@ class SubStatus:
     이벤트를 낼 수 있게 한다(실패는 409 스킵이 아니다)."""
 
     path: str
-    ok: bool                 # SUB 존재 확인(직접 GET 또는 부모 child index)
-    created: bool            # 이번 호출에서 201 (기존재 시 False)
-    verified: bool           # 생성 후 GET이 SUB를 반환
+    ok: bool  # SUB 존재 확인(직접 GET 또는 부모 child index)
+    created: bool  # 이번 호출에서 201 (기존재 시 False)
+    verified: bool  # 생성 후 GET이 SUB를 반환
     detail: str = ""
-    response: OneM2MResponse | None = None   # 마지막 유효 응답 (create 또는 GET)
-    classification: str | None = None        # 실패의 classify() 결과, ok면 None
-    ri: str | None = None                    # 생성된 SUB의 resourceId (MQTT sur 보조 별칭)
+    response: OneM2MResponse | None = None  # 마지막 유효 응답 (create 또는 GET)
+    classification: str | None = None  # 실패의 classify() 결과, ok면 None
+    ri: str | None = None  # 생성된 SUB의 resourceId (MQTT sur 보조 별칭)
 
 
 class ResourceOps:
@@ -82,8 +82,9 @@ class ResourceOps:
 
     # -- AE ------------------------------------------------------------------
 
-    def ensure_ae(self, parent: str, name: str, api: str | None = None,
-                  poa: list[str] | None = None) -> tuple[str, str | None]:
+    def ensure_ae(
+        self, parent: str, name: str, api: str | None = None, poa: list[str] | None = None
+    ) -> tuple[str, str | None]:
         """AE를 생성한다. origin 변형 탐색은 하지 않는다.
 
         (path, aei) 반환: 201이면 본문의 aei, 409면 None(호출자가 저장된
@@ -166,7 +167,16 @@ class ResourceOps:
         allowed = {key: attrs[key] for key in ("mni", "mbs", "mia") if key in attrs}
         if not allowed:
             raise ValueError("CNT update requires at least one of mni, mbs, or mia")
-        return self.client.update(path, {"m2m:cnt": allowed})
+        response = self.client.update(path, {"m2m:cnt": allowed})
+        if not response.ok:
+            return response
+        probe = self.client.get(path)
+        if not probe.ok:
+            return probe
+        actual = probe.body.get("m2m:cnt", {}) if isinstance(probe.body, dict) else {}
+        if any(actual.get(key) != value for key, value in allowed.items()):
+            raise TransportError(f"CNT attributes not confirmed at {path}: {allowed}")
+        return response
 
     # -- CIN -----------------------------------------------------------------
 
@@ -193,11 +203,20 @@ class ResourceOps:
         if et is not None:
             attrs["et"] = et
         r = self.client.create(parent, TY_CIN, {"m2m:cin": attrs})
-        if r.status == 201:
+        if r.status == 201 and r.ok:
             return CinResult(created=True, duplicate=False, response=r)
         if rn is not None and _is_duplicate(r):
-            log.debug("CIN %s/%s duplicate rn — idempotent success", parent, rn)
-            return CinResult(created=False, duplicate=True, response=r)
+            probe = self.client.get(f"{parent.rstrip('/')}/{rn}")
+            if not probe.ok:
+                return CinResult(created=False, duplicate=False, response=probe)
+            cin = probe.body.get("m2m:cin", {}) if isinstance(probe.body, dict) else {}
+            previous = cin.get("con")
+            if isinstance(previous, str):
+                with contextlib.suppress(ValueError):
+                    previous = json.loads(previous)
+            if previous == con and (et is None or cin.get("et") == et):
+                return CinResult(created=False, duplicate=True, response=probe)
+            raise ValueError(f"CIN name collision with different sample: {parent}/{rn}")
         return CinResult(created=False, duplicate=False, response=r)
 
     # -- SUB -----------------------------------------------------------------
@@ -270,6 +289,7 @@ class ResourceOps:
         nu: list[str],
         net: list[int] | None = None,
         nct: int = 1,
+        chty: list[int] | None = None,
     ) -> SubStatus:
         """구독을 조회/생성하고 생성 후 읽기로 확인한다. 예외 대신 SubStatus를
         반환해 프로비저닝이 실패를 provisioningStatus 이벤트로 보고한다.
@@ -279,7 +299,7 @@ class ResourceOps:
         SUB만은 create-first를 쓰지 않는다. tinyIoT가 중복 URI를 409가 아닌
         500으로 잘못 매핑하므로 direct GET, 부모 child index 순으로 먼저 찾는다.
         """
-        body = {
+        body: dict[str, Any] = {
             "m2m:sub": {
                 "rn": name,
                 "nu": nu,
@@ -287,6 +307,8 @@ class ResourceOps:
                 "nct": nct,
             }
         }
+        if chty is not None:
+            body["m2m:sub"]["enc"]["chty"] = chty
         path = f"{parent.rstrip('/')}/{name}"
 
         # 표준 CSE에서는 직접 RETRIEVE로 속성까지 검증할 수 있다.
@@ -294,8 +316,12 @@ class ResourceOps:
             preflight = self.client.get(path)
         except (TransportError, OversizeError) as e:
             return SubStatus(
-                path=path, ok=False, created=False, verified=False,
-                detail=f"pre-create read failed: {e}", classification=classify(e),
+                path=path,
+                ok=False,
+                created=False,
+                verified=False,
+                detail=f"pre-create read failed: {e}",
+                classification=classify(e),
             )
         if preflight.ok:
             created = False
@@ -310,8 +336,12 @@ class ResourceOps:
                 r = self.client.create(parent, TY_SUB, body)
             except (TransportError, OversizeError) as e:
                 return SubStatus(
-                    path=path, ok=False, created=False, verified=False,
-                    detail=f"create failed: {e}", classification=classify(e),
+                    path=path,
+                    ok=False,
+                    created=False,
+                    verified=False,
+                    detail=f"create failed: {e}",
+                    classification=classify(e),
                 )
 
             if r.status == 201:
@@ -325,17 +355,25 @@ class ResourceOps:
                 if child is not None:
                     return self._indexed_sub_status(path, False, child, parent_probe)
                 return SubStatus(
-                    path=path, ok=False, created=False, verified=False,
+                    path=path,
+                    ok=False,
+                    created=False,
+                    verified=False,
                     detail=f"create rejected: HTTP {r.status} rsc={r.rsc} body={r.body!r}",
-                    response=r, classification=classify(r),
+                    response=r,
+                    classification=classify(r),
                 )
 
             try:
                 probe = self.client.get(path)
             except (TransportError, OversizeError) as e:
                 return SubStatus(
-                    path=path, ok=False, created=created, verified=False,
-                    detail=f"post-create read failed: {e}", classification=classify(e),
+                    path=path,
+                    ok=False,
+                    created=created,
+                    verified=False,
+                    detail=f"post-create read failed: {e}",
+                    classification=classify(e),
                 )
 
             if not probe.ok:
@@ -343,33 +381,57 @@ class ResourceOps:
                 if child is not None:
                     return self._indexed_sub_status(path, created, child, parent_probe)
                 return SubStatus(
-                    path=path, ok=False, created=created, verified=False,
+                    path=path,
+                    ok=False,
+                    created=created,
+                    verified=False,
                     detail=f"post-create read: HTTP {probe.status} rsc={probe.rsc}",
-                    response=probe, classification=classify(probe),
+                    response=probe,
+                    classification=classify(probe),
                 )
         if probe.ok:
             # 검증은 존재가 아니라 속성 일치 — 잔존 SUB의 nu가 다르면 알림이
             # 미등록 라우트로 떨어져 무음 손실된다
             existing = (probe.body or {}).get("m2m:sub", {}) if isinstance(probe.body, dict) else {}
-            if not created and sorted(existing.get("nu") or []) != sorted(nu):
-                log.warning("SUB %s nu mismatch (%s != %s) — recreating",
-                            path, existing.get("nu"), nu)
+            expected_enc = body["m2m:sub"]["enc"]
+            mismatch = (
+                sorted(existing.get("nu") or []) != sorted(nu)
+                or existing.get("nct") != nct
+                or any(
+                    (existing.get("enc") or {}).get(key) != value
+                    for key, value in expected_enc.items()
+                )
+            )
+            if not created and mismatch:
+                log.warning("SUB %s notification settings changed — recreating", path)
                 try:
                     self.client.delete(path)
                     r2 = self.client.create(parent, TY_SUB, body)
                 except (TransportError, OversizeError) as e:
-                    return SubStatus(path=path, ok=False, created=False, verified=False,
-                                     detail=f"recreate failed: {e}",
-                                     classification=classify(e))
+                    return SubStatus(
+                        path=path,
+                        ok=False,
+                        created=False,
+                        verified=False,
+                        detail=f"recreate failed: {e}",
+                        classification=classify(e),
+                    )
                 if r2.status != 201:
-                    return SubStatus(path=path, ok=False, created=False, verified=False,
-                                     detail=f"recreate rejected: HTTP {r2.status} rsc={r2.rsc}",
-                                     response=r2, classification=classify(r2))
+                    return SubStatus(
+                        path=path,
+                        ok=False,
+                        created=False,
+                        verified=False,
+                        detail=f"recreate rejected: HTTP {r2.status} rsc={r2.rsc}",
+                        response=r2,
+                        classification=classify(r2),
+                    )
                 created = True
             log.info("%s SUB %s (verified)", "CREATED" if created else "EXISTS ", path)
             sub_ri = existing.get("ri") if isinstance(existing, dict) else None
-            return SubStatus(path=path, ok=True, created=created, verified=True,
-                             response=probe, ri=sub_ri)
+            return SubStatus(
+                path=path, ok=True, created=created, verified=True, response=probe, ri=sub_ri
+            )
         raise AssertionError("SUB probe must be successful at this point")
 
     # -- 기타 ----------------------------------------------------------------
@@ -380,9 +442,7 @@ class ResourceOps:
         head, sep, _ = label.partition("=")
         return head + sep
 
-    def update_lbl(
-        self, path: str, labels: list[str], ty_key: str = "m2m:cnt"
-    ) -> OneM2MResponse:
+    def update_lbl(self, path: str, labels: list[str], ty_key: str = "m2m:cnt") -> OneM2MResponse:
         """lbl을 키 단위 병합으로 UPDATE — 같은 'k=' 라벨만 교체, 나머지 보존.
 
         oneM2M UPDATE는 lbl 전체를 교체하므로 통짜 전송은 qos:*와
@@ -406,13 +466,17 @@ class ResourceOps:
     def retrieve(self, path: str) -> OneM2MResponse:
         return self.client.get(path)
 
-    def list_child_cins(self, parent: str, limit: int | None = None) -> list[dict[str, Any]]:
+    def list_child_cins(
+        self, parent: str, limit: int | None = None, *, created_after: str | None = None
+    ) -> list[dict[str, Any]]:
         """캐치업 스윕용으로 컨테이너의 자식 CIN을 RETRIEVE한다.
 
         ct 오름차순(== CSE 생성 순서)으로 [{ri, ct, con}, ...]를 반환한다.
         JSON 문자열 con은 객체로 되돌린다.
         """
-        params: dict[str, Any] = {"rcn": 4}  # 속성 + 자식 리소스
+        params: dict[str, Any] = {"rcn": 4, "ty": TY_CIN, "lvl": 1}
+        if created_after is not None:
+            params["cra"] = created_after
         if limit is not None:
             params["lim"] = limit
         r = self.client.get(parent, params=params)
@@ -438,7 +502,7 @@ class ResourceOps:
             if isinstance(con, str):
                 with contextlib.suppress(ValueError, TypeError):
                     con = json.loads(con)  # JSON이 아니면 원문 문자열 유지
-            out.append({"ri": cin.get("ri"), "ct": cin.get("ct"), "con": con})
+            out.append({"ri": cin.get("ri"), "ct": cin.get("ct"), "et": cin.get("et"), "con": con})
         out.sort(key=lambda c: c["ct"] or "")
         return out
 

@@ -30,8 +30,6 @@ from ipe.qos.configuration import (
     QoSConfigError,
     _explicit_qos_fields,
     _parse_qos_profiles,
-    command_qos_resolve_message,
-    command_qos_violation,
 )
 from ipe.qos.configuration import (
     _action_qos as _qos_channels,
@@ -39,7 +37,7 @@ from ipe.qos.configuration import (
 from ipe.qos.configuration import (
     _resolve_qos as _qos_profile,
 )
-from ipe.qos.models import ACTION_QOS_CHANNELS, QosFcntSpec, QoSSpec
+from ipe.qos.models import ACTION_QOS_CHANNELS, QoSSpec
 from ipe.runtime.naming import (
     RobotSpec,
     apply_captures,
@@ -77,7 +75,6 @@ class ResolvedConfig:
     topics: list[TopicSpec] = field(default_factory=list)
     services: list[ServiceSpec] = field(default_factory=list)
     actions: list[ActionSpec] = field(default_factory=list)
-    qos_fcnt: QosFcntSpec = field(default_factory=QosFcntSpec)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -521,21 +518,6 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
         used_robot_ids = {spec.robot_id for group in (topics, services, actions) for spec in group}
         by_id = {robot_id: robot for robot_id, robot in by_id.items() if robot_id in used_robot_ids}
 
-    qf = config.get("qos_fcnt", {})
-    qos_fcnt = QosFcntSpec(
-        enabled=bool(qf.get("enabled", True)),
-        type=qf.get("type", "ros:tqos"),
-        cnd=qf.get("cnd", "kr.ac.sejong.seslab.ros2.moduleclass.topicQos"),
-        service_type=qf.get("service_type", "ros:sqos"),
-        service_cnd=qf.get("service_cnd", "kr.ac.sejong.seslab.ros2.moduleclass.serviceQos"),
-        action_type=qf.get("action_type", "ros:aqos"),
-        action_cnd=qf.get("action_cnd", "kr.ac.sejong.seslab.ros2.moduleclass.actionQos"),
-        lbl_compat=bool(qf.get("lbl_compat", True)),
-        allow_update=bool(qf.get("allow_update", False)),
-        publish_min_interval_ms=int(qf.get("publish_min_interval_ms", 5000)),
-        peers_max=int(qf.get("peers_max", 8)),
-    )
-
     return ResolvedConfig(
         instance_id=config.get("ipe", {}).get("instance_id", "ros2-ipe"),
         cse=cse,
@@ -555,7 +537,6 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
         topics=topics,
         services=services,
         actions=actions,
-        qos_fcnt=qos_fcnt,
         raw=config,
     )
 
@@ -700,13 +681,6 @@ def _resolve_topics(rules, discovered, ctx: _Ctx) -> list[TopicSpec]:
                 else None
             )
 
-        if direction in ("command", "both"):
-            command_effective = command_qos or qos
-            violation = command_qos_violation(
-                command_effective.liveliness, command_effective.deadline_ms
-            )
-            if violation:
-                raise ResolveError(command_qos_resolve_message(violation, interface))
         if direction in ("observe", "both") and qos.lifespan_ms is not None:
             log.warning(
                 "observe topic '%s': lifespan_ms on a subscription expires samples by "

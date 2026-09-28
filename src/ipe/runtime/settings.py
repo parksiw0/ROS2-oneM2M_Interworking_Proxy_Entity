@@ -12,7 +12,6 @@ from cerberus import Validator
 from ipe.core.transaction import termination_load_message, termination_violation
 from ipe.onem2m.client import CSE_SETTINGS_FIELD
 from ipe.qos.configuration import (
-    QOS_FCNT_FIELD,
     QOS_PROFILES_FIELD,
     QoSConfigError,
     _normalize_qos_case,
@@ -436,6 +435,7 @@ CONFIG_SCHEMA: dict[str, Any] = {
                 "default": ["robot_description", "tf_static"],
             },
             "self_echo_window_sec": {"type": ["integer", "float"], "min": 0, "default": 0.5},
+            "command_ack_timeout_ms": {"type": "integer", "min": 1, "default": 5000},
             "qos_event_coalesce_sec": {"type": ["integer", "float"], "min": 0, "default": 5.0},
         },
         "default": {},
@@ -529,6 +529,5 @@ CONFIG_SCHEMA: dict[str, Any] = {
         "default": {},
     },
     # QoS flexContainer 게시 (QoS_FCNT_설계서 §4~5)
-    "qos_fcnt": QOS_FCNT_FIELD,
     "expose": {"type": "list", "required": False, "default": []},  # 예약 필드(D2)
 }

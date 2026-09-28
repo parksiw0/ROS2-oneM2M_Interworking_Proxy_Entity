@@ -32,7 +32,7 @@ def duration_ms(duration: Any) -> int | None:
     ns = duration.nanoseconds if hasattr(duration, "nanoseconds") else int(duration)
     if ns == 0 or ns >= INT64_MAX:
         return None
-    return ns // 1_000_000
+    return (ns + 999_999) // 1_000_000
 
 
 def _policy_name(value: Any) -> str:
@@ -71,7 +71,7 @@ def choose_kind(peers, field, configured, strengths, *, weakest, explicit=False)
         if (name := _policy_name(getattr(peer, field))) in strengths
     ]
     if explicit and configured in strengths:
-        pool.append((strengths[configured], configured))
+        return configured
     if not pool:
         return configured
     chosen = (min if weakest else max)(pool)[1]

@@ -34,6 +34,7 @@ def ct_to_epoch(
     if not ct:
         return None
     import time as _time
+
     base, _, millis = ct.partition(",")
     frac = float(f"0.{millis}") if millis.isdigit() else 0.0
     try:
@@ -52,8 +53,24 @@ def ct_to_epoch(
     # 미래(±2s 허용 초과) 해석은 배제하고, 과거 해석 중 현재에 가까운 쪽
     past = [e for e in {utc, cse_local} if ref - e >= -2.0]
     if not past:
-        return None                           # 양쪽 다 미래 — 신선도 증명 불가
+        return None  # 양쪽 다 미래 — 신선도 증명 불가
     return max(past)
+
+
+def expiration_to_epoch(value: str | None, cse_timezone: str = "UTC") -> float | None:
+    """Parse et using the configured CSE timezone; future expiration is valid."""
+    if not isinstance(value, str) or not value:
+        return None
+    base, separator, fraction = value.partition(",")
+    if separator and (not fraction.isdigit() or len(fraction) > 6):
+        return None
+    try:
+        parsed = datetime.strptime(base, "%Y%m%dT%H%M%S")
+        if cse_timezone != "local":
+            parsed = parsed.replace(tzinfo=ZoneInfo(cse_timezone))
+        return parsed.timestamp() + (float("0." + fraction) if fraction else 0.0)
+    except (ValueError, KeyError, OverflowError):
+        return None
 
 
 def epoch_to_onem2m_ts(epoch: float, timestamp_timezone: str = "UTC") -> str:
@@ -83,9 +100,7 @@ def sanitize_value(v: Any) -> Any:
     return v
 
 
-def project_fields(
-    payload: dict[str, Any], fields: list[str] | None
-) -> dict[str, Any]:
+def project_fields(payload: dict[str, Any], fields: list[str] | None) -> dict[str, Any]:
     """``selected_fields``(점 표기 중첩 경로)를 투영하고 sanitize한다.
 
     선택이 없으면 전체 payload를 sanitize. 없는 경로는 조용히 생략한다 —

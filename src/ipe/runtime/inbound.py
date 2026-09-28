@@ -14,13 +14,13 @@ from ipe.core.common import deep_merge as _deep_merge
 from ipe.core.common import project_top_level as _project
 from ipe.core.models import ActionSpec, ServiceSpec, TopicSpec
 from ipe.core.payload import ct_to_epoch as _ct_to_epoch
+from ipe.core.payload import expiration_to_epoch
 from ipe.core.pipeline import Op
 from ipe.core.transaction import ActionTransactionManager, ServiceTransactionManager
 from ipe.core.vocab import CLASS_OBSERVE_BULK, CLASS_TERMINAL
 from ipe.onem2m.catchup import CatchUpSweeper
 from ipe.onem2m.notification import Notification
 from ipe.onem2m.resource_ops import ResourceOps
-from ipe.qos.requests import fields_in_update, parse_cf_update, policy_changes_to_cf
 from ipe.runtime.dispatcher import InboundEvent
 from ipe.runtime.queues import InboundQueue
 from ipe.runtime.state import StatePersistence
@@ -152,10 +152,23 @@ class InboundProcessor:
             return self._admit(path_key, notif)
 
     def catchup_admit(
-        self, path_key: str, cin_ri: str, con: dict[str, Any] | None, ct: str | None
+        self,
+        path_key: str,
+        cin_ri: str,
+        con: dict[str, Any] | None,
+        ct: str | None,
+        et: str | None = None,
     ) -> str:
         notif = Notification(
-            vrq=False, sur=None, net=3, cr=None, cin_ri=cin_ri, cin_ct=ct, con=con, raw={}
+            vrq=False,
+            sur=None,
+            net=3,
+            cr=None,
+            cin_ri=cin_ri,
+            cin_ct=ct,
+            cin_et=et,
+            con=con,
+            raw={},
         )
         with self._admission_lock:
             return self._admit(path_key, notif)
@@ -210,8 +223,6 @@ class InboundProcessor:
             "action_goal": "actionStatus",
             "cancel": "actionStatus",
             "decision": "provisioningStatus",
-            "qos_update": "qosStatus",
-            "qos_policy": "qosStatus",
         }.get(kind, "ipeHealth")
 
     def drain(self) -> None:
@@ -253,10 +264,6 @@ class InboundProcessor:
             self._dispatch_cancel(ev, corr)
         elif ev.kind == "decision":
             self._dispatch_decision(ev, corr)
-        elif ev.kind == "qos_update":
-            self._dispatch_qos_update(ev, corr)
-        elif ev.kind == "qos_policy":
-            self._dispatch_qos_policy(ev, corr)
         else:
             self.outbound.emit_event(
                 "ipeHealth", "warning", {"event": "unhandledKind", "kind": ev.kind}
@@ -290,7 +297,13 @@ class InboundProcessor:
             payload,
             _ct_to_epoch(ev.ct, cse_timezone=self.registry.rc.cse.timezone),
             getattr(ev, "ingest_monotonic", None) or time.monotonic(),
+            cin_expires_at=expiration_to_epoch(ev.et, cse_timezone=self.registry.rc.cse.timezone),
+            expiration_present=ev.et is not None,
         )
+        if outcome.published:
+            self.adapter.track_command_ack(
+                spec, corr, self.registry.rc.policy.get("command_ack_timeout_ms", 5000)
+            )
         if outcome.status == "approvalRequired":
             self._request_control_approval(spec, payload)
         self.outbound.emit_event(
@@ -620,7 +633,9 @@ class InboundProcessor:
 
         def on_goal_response(goal_id: str, accepted: bool) -> None:
             t = time.time()
-            if not self.act_tx.set_state(goal_id, "goalAccepted" if accepted else "goalRejected", t):
+            if not self.act_tx.set_state(
+                goal_id, "goalAccepted" if accepted else "goalRejected", t
+            ):
                 return
             if accepted:
                 self._action_event(ev, goal_id, 2, None, "accepted")
@@ -746,252 +761,6 @@ class InboundProcessor:
                 )
             )
 
-
-    def _apply_qos_candidate(
-        self,
-        spec: Any,
-        key: tuple[str, str],
-        direction: str,
-        candidate: Any,
-        explicit_fields: frozenset[str] | None = None,
-    ) -> tuple[bool, str, list[str]]:
-        """Validate, rebind, persist, and publish one topic-direction QoS change."""
-        from ipe.qos.configuration import command_qos_violation
-
-        if direction == "command":
-            violation = command_qos_violation(
-                candidate.liveliness,
-                candidate.deadline_ms,
-            )
-            if violation:
-                return False, f"command qos violation: {violation} (§8.5)", []
-        ok, reasons = self.adapter.check_candidate(key, candidate, direction, explicit_fields=explicit_fields)
-        if not ok:
-            return False, f"predicted incompatible: {'; '.join(reasons)}", reasons
-        rebind = getattr(self.adapter, "rebind_direction", None)
-        rebound = (
-            rebind(key, candidate, direction, explicit_fields=explicit_fields)
-            if rebind is not None
-            else self.adapter.rebind_interface(key, candidate)
-        )
-        if not rebound:
-            return False, "rebind failed and the previous endpoint was restored", reasons
-        self._persist_qos_override(key[0], key[1], direction, candidate, spec.qos_explicit_fields)
-        cache_key = (key[0], key[1], direction)
-        self.status.invalidate_qos(cache_key)
-        self.status.publish_qos(only_key=key)
-        return True, "", reasons
-
-    def _persist_qos_override(
-        self,
-        robot: str,
-        interface: str,
-        direction: str,
-        qos: Any,
-        explicit_fields: frozenset[str] = frozenset(),
-    ) -> None:
-        saved = self.state.get_kv("qos_overrides", {})
-        saved[f"{robot}|{direction}|{interface}"] = {**qos.__dict__, "_explicit_fields": sorted(explicit_fields)}
-        self.state.set_kv("qos_overrides", saved)
-
-    def apply_saved_qos_overrides(self, rc: Any) -> None:
-        """Restore accepted topic QoS requests before DDS endpoints are created."""
-        from ipe.qos.models import QoSSpec
-
-        saved = self.state.get_kv("qos_overrides", {})
-        for spec in rc.topics:
-            for direction in ("observe", "command"):
-                if direction == "observe" and spec.direction not in ("observe", "both"):
-                    continue
-                if direction == "command" and spec.direction not in ("command", "both"):
-                    continue
-                value = saved.get(f"{spec.robot_id}|{direction}|{spec.interface}")
-                if not isinstance(value, dict):
-                    continue
-                try:
-                    values = {key: item for key, item in value.items() if key != "_explicit_fields"}
-                    spec.set_qos_for(direction, QoSSpec(**values))
-                    if direction == "observe":
-                        spec.qos_explicit_fields |= frozenset(value.get("_explicit_fields", set(values) - {"profile"}))
-                        spec.qos_explicit = bool(spec.qos_explicit_fields)
-                except (TypeError, ValueError) as exc:
-                    log.warning(
-                        "ignored invalid saved QoS override for %s: %s", spec.interface, exc
-                    )
-
-
-    def _dispatch_qos_update(self, ev: InboundEvent, corr: str) -> None:
-        now = time.time()
-        direction = (ev.meta or {}).get("direction", "observe")
-        key = (ev.robot_id, ev.interface)
-        spec_key = ("command" if direction == "command" else "observe", ev.robot_id, ev.interface)
-        spec = self.registry.specs_by_key.get(spec_key)
-        payload = ev.payload or {}
-
-        def _reject(reason: str) -> None:
-            self.outbound.emit_event(
-                "qosStatus",
-                "warning",
-                {
-                    "event": "qosUpdateRejected",
-                    "interface": ev.interface,
-                    "robot": ev.robot_id,
-                    "direction": direction,
-                    "reason": reason,
-                },
-            )
-            # 원복: 직전 정본 레코드 재게시로 CSE의 cf*를 되돌린다
-            self.status.invalidate_qos((ev.robot_id, ev.interface, direction))
-            self.status.publish_qos(only_key=key)
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
-
-        if not self.registry.rc.qos_fcnt.allow_update or spec is None:
-            _reject("qos update not allowed" if spec is not None else "notBound")
-            return
-        base = spec.qos_for(direction)
-        candidate, why = parse_cf_update(payload, base)
-        if candidate is None:
-            _reject(why)
-            return
-        if candidate == base:
-            # 에코 가드: 자기 총함수 게시(또는 무변경 UPDATE)의 NOTIFY
-            self._finish(ev.robot_id, ev.interface, corr, "succeeded", now)
-            return
-        ok, why, reasons = self._apply_qos_candidate(spec, key, direction, candidate, fields_in_update(payload))
-        if not ok:
-            _reject(why)
-            return
-        if reasons:
-            self.outbound.emit_event(
-                "qosStatus",
-                "warning",
-                {
-                    "event": "predictedIncompatible",
-                    "interface": ev.interface,
-                    "robot": ev.robot_id,
-                    "reasons": reasons,
-                },
-            )
-        self.outbound.emit_event(
-            "qosStatus",
-            "info",
-            {
-                "event": "qosConfigUpdated",
-                "interface": ev.interface,
-                "robot": ev.robot_id,
-                "direction": direction,
-            },
-        )
-        self._finish(ev.robot_id, ev.interface, corr, "succeeded", now)
-
-    def _dispatch_qos_policy(self, ev: InboundEvent, corr: str) -> None:
-        now = time.time()
-        payload = ev.payload or {}
-        request_id = str(payload.get("requestId") or corr)
-        target = payload.get("target")
-
-        def reject(reason: str, *, robot: str = "-", interface: str = "") -> None:
-            self.outbound.emit_event(
-                "qosStatus",
-                "warning",
-                {
-                    "event": "qosPolicyRejected",
-                    "requestId": request_id,
-                    "robot": robot,
-                    "interface": interface,
-                    "reason": reason,
-                },
-            )
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
-
-        if not isinstance(target, dict):
-            reject("target must be an object")
-            return
-        robot = str(target.get("robot", ""))
-        interface = str(target.get("interface", ""))
-        direction = str(target.get("direction", "observe")).lower()
-        interface_kind = str(target.get("kind", "topic")).lower()
-        if interface_kind != "topic":
-            reject(
-                "dynamic QoS updates are currently supported only for topic interfaces",
-                robot=robot,
-                interface=interface,
-            )
-            return
-        if direction not in ("observe", "command"):
-            reject("direction must be observe or command", robot=robot, interface=interface)
-            return
-        spec = self.registry.specs_by_key.get((direction, robot, interface))
-        if spec is None:
-            reject("target topic direction is not bound", robot=robot, interface=interface)
-            return
-        changes = payload.get("changes")
-        if not isinstance(changes, dict):
-            reject("changes must be an object", robot=robot, interface=interface)
-            return
-        cache_key = (robot, interface, direction)
-        base_revision = payload.get("baseRevision")
-        if base_revision is not None:
-            if not isinstance(base_revision, int) or isinstance(base_revision, bool):
-                reject("baseRevision must be an integer", robot=robot, interface=interface)
-                return
-            current_revision = self.status.revision(cache_key)
-            if base_revision != current_revision:
-                reject(
-                    f"stale baseRevision {base_revision}; current is {current_revision}",
-                    robot=robot,
-                    interface=interface,
-                )
-                return
-        translated, why = policy_changes_to_cf(changes)
-        if translated is None:
-            reject(why, robot=robot, interface=interface)
-            return
-        candidate, why = parse_cf_update(translated, spec.qos_for(direction))
-        if candidate is None:
-            reject(why, robot=robot, interface=interface)
-            return
-        requested_fields = fields_in_update(translated)
-        if candidate == spec.qos_for(direction) and (
-            direction != "observe" or requested_fields <= spec.qos_explicit_fields
-        ):
-            self.outbound.emit_event(
-                "qosStatus",
-                "info",
-                {
-                    "event": "qosPolicyUnchanged",
-                    "requestId": request_id,
-                    "robot": robot,
-                    "interface": interface,
-                    "direction": direction,
-                },
-            )
-            self._finish(ev.robot_id, ev.interface, corr, "succeeded", now)
-            return
-        ok, why, warnings = self._apply_qos_candidate(
-            spec,
-            (robot, interface),
-            direction,
-            candidate,
-            requested_fields,
-        )
-        if not ok:
-            reject(why, robot=robot, interface=interface)
-            return
-        self.outbound.emit_event(
-            "qosStatus",
-            "info",
-            {
-                "event": "qosPolicyApplied",
-                "requestId": request_id,
-                "robot": robot,
-                "interface": interface,
-                "direction": direction,
-                "warnings": warnings,
-            },
-        )
-        self._finish(ev.robot_id, ev.interface, corr, "succeeded", now)
-
     def _dispatch_decision(self, ev: InboundEvent, corr: str) -> None:
         """확인 워크플로 결정 수신(§5.4) — approve는 재시작 없이 게이트를 연다.
         corr는 dedup 키(CIN ri)이고, 제안 식별은 proposalId가 한다."""
@@ -1026,7 +795,7 @@ class InboundProcessor:
     def publish_contracts(self) -> None:
         for key, spec in list(self.registry.specs_by_key.items()):
             self.publish_contract(key, spec)
-        self.status.publish_qos()
+        self.status.apply_qos_mapping()
 
     def publish_contract(self, key: tuple[str, str, str], spec: Any) -> None:
         kind, robot, iface = key

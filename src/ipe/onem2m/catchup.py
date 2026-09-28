@@ -8,13 +8,16 @@ NOTIFY 수신 위치와 복구 위치를 분리하고, 경계 시각의 중복�
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
+
+from ipe.core.payload import ct_to_epoch, epoch_to_onem2m_ts
 
 log = logging.getLogger(__name__)
 
 # admission_fn(path_key, cin_ri, con, ct) -> 'ok'|'duplicate'|'overflow'|'invalid'|'denied'
-AdmissionFn = Callable[[str, str, dict[str, Any] | None, str | None], str]
+AdmissionFn = Callable[[str, str, dict[str, Any] | None, str | None, str | None], str]
 
 
 class CatchUpSweeper:
@@ -24,15 +27,20 @@ class CatchUpSweeper:
         self.admission_fn = admission_fn
         # path_key -> 입력 리프 CNT의 절대 CSE 경로
         self.input_cnts: dict[str, str] = {}
+        self._volatile_since: dict[str, float] = {}
+        self.timezone = "local"
 
     def register(self, path_key: str, cnt_path: str) -> None:
         self._initialize_marker(path_key)
         self.input_cnts[path_key] = cnt_path
 
-    def replace(self, input_cnts: dict[str, str]) -> None:
+    def replace(self, input_cnts: dict[str, str], volatile_inputs: set[str] | None = None) -> None:
         """활성 binding generation의 입력 CNT 집합으로 원자적 참조를 교체한다."""
         for path_key in input_cnts:
             self._initialize_marker(path_key)
+        self._volatile_since = {
+            key: self._volatile_since.get(key, time.time()) for key in (volatile_inputs or set())
+        }
         self.input_cnts = dict(input_cnts)
 
     def _initialize_marker(self, path_key: str) -> None:
@@ -68,18 +76,32 @@ class CatchUpSweeper:
         marker_key = f"catchup_cin_ct:{path_key}"
         marker = self.state.get_kv(marker_key)
         completed = marker
-        cins = self.ops.list_child_cins(cnt_path)
+        marker_epoch = ct_to_epoch(marker, cse_timezone=self.timezone)
+        # CSE implementations differ on cra boundary inclusion. Request overlap;
+        # the local marker and admission dedup decide which samples are new.
+        after = (
+            epoch_to_onem2m_ts(marker_epoch - 1, self.timezone)
+            if marker_epoch is not None
+            else None
+        )
+        cins = self.ops.list_child_cins(cnt_path, created_after=after)
         # tinyIoT ct 형식(yyyymmddThhmmss)은 사전순 정렬 == 시간순
         cins.sort(key=lambda c: (c.get("ct") or "", c.get("ri") or ""))
         count = 0
         for cin in cins:
             ct = cin.get("ct")
+            since = self._volatile_since.get(path_key)
+            if since is not None:
+                created = ct_to_epoch(ct, cse_timezone=self.timezone)
+                if created is None or created <= since:
+                    continue
             # ct has second precision: replay the boundary second and let
             # admission dedup distinguish different CINs with the same ct.
             if marker is not None and ct is not None and ct < marker:
                 continue
-            verdict = self.admission_fn(path_key, cin.get("ri", ""),
-                                        cin.get("con"), ct)
+            verdict = self.admission_fn(
+                path_key, cin.get("ri", ""), cin.get("con"), ct, cin.get("et")
+            )
             if verdict in ("overflow", "denied"):
                 break
             self.mark_processed(path_key, ct)

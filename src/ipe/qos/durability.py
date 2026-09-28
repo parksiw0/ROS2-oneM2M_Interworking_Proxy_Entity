@@ -29,5 +29,7 @@ def value(spec):
     return spec.durability
 
 
-def mapping():
+def mapping(spec=None):
+    if spec is not None and spec.durability == "VOLATILE":
+        return {"handler": "liveNotificationsOnly", "result": "NO_ADDITIONAL_MAPPING"}
     return {"handler": "ros2EndpointAndCseRetention", "result": "APPROXIMATED"}

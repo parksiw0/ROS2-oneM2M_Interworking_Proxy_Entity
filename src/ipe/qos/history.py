@@ -19,14 +19,11 @@ def container_attrs(spec, keep_all_limit):
 
 
 def mapping(spec, direction, paths, keep_all_limit):
-    if direction != "observe":
-        return {
-            "result": "PRESERVED",
-            "reason": "DDS writer cache depth does not control command retention",
-        }
-    if paths.get("history"):
+    views = ("history", "latest") if direction == "observe" else ("command",)
+    target = next((paths[view] for view in views if paths.get(view)), None)
+    if target:
         attrs = {
-            "resource": paths["history"],
+            "resource": target,
             "attribute": "mni",
             "value": container_attrs(spec, keep_all_limit)["mni"],
             "result": "APPROXIMATED",

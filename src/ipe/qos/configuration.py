@@ -33,91 +33,6 @@ QOS_PROFILES_FIELD = {
     "minlength": 1,
 }
 
-QOS_FCNT_FIELD = {
-    "type": "dict",
-    "required": False,
-    "schema": {
-        "enabled": {"type": "boolean", "default": True},
-        "type": {"type": "string", "empty": False, "default": "ros:tqos"},
-        "cnd": {
-            "type": "string",
-            "empty": False,
-            "default": "kr.ac.sejong.seslab.ros2.moduleclass.topicQos",
-        },
-        "service_type": {"type": "string", "empty": False, "default": "ros:sqos"},
-        "service_cnd": {
-            "type": "string",
-            "empty": False,
-            "default": "kr.ac.sejong.seslab.ros2.moduleclass.serviceQos",
-        },
-        "action_type": {"type": "string", "empty": False, "default": "ros:aqos"},
-        "action_cnd": {
-            "type": "string",
-            "empty": False,
-            "default": "kr.ac.sejong.seslab.ros2.moduleclass.actionQos",
-        },
-        "lbl_compat": {"type": "boolean", "default": True},
-        "allow_update": {"type": "boolean", "default": False},
-        "publish_min_interval_ms": {"type": "integer", "min": 0, "default": 5000},
-        "peers_max": {"type": "integer", "min": 0, "default": 8},
-    },
-    "default": {},
-}
-
-
-# ---------------------------------------------------------------------------
-# §8.5 — command 퍼블리셔 금지 QoS (MANUAL liveliness / 유한 deadline)
-# ---------------------------------------------------------------------------
-
-
-def command_qos_violation(liveliness: Any, deadline_ms: Any) -> str | None:
-    """위반 종류 판정: 'liveliness' | 'deadline' | None.
-
-    검사 순서가 곧 보고 순서다 — 둘 다 위반이면 liveliness가 이긴다(기존 동작).
-    """
-    if liveliness == "MANUAL_BY_TOPIC":
-        return "liveliness"
-    if deadline_ms is not None:
-        return "deadline"
-    return None
-
-
-_COMMAND_QOS_LOAD_MSG = {
-    "liveliness": (
-        "{where}: liveliness MANUAL_BY_TOPIC is not allowed on command "
-        "topics (§8.5) — the IPE does not assert liveliness; use "
-        "command.liveliness_lease_ms for robot-side IPE-death detection."
-    ),
-    "deadline": (
-        "{where}: a finite deadline_ms is not allowed on command topics "
-        "(§8.5) — commands are aperiodic; use command.watchdog_ms instead."
-    ),
-}
-
-_COMMAND_QOS_RESOLVE_MSG = {
-    "liveliness": (
-        "command topic '{interface}': liveliness MANUAL_BY_TOPIC is not "
-        "allowed (§8.5); use command.liveliness_lease_ms instead"
-    ),
-    "deadline": (
-        "command topic '{interface}': finite deadline_ms is not allowed "
-        "(§8.5); use command.watchdog_ms instead"
-    ),
-}
-
-
-def command_qos_load_message(violation: str, where: str) -> str:
-    return _COMMAND_QOS_LOAD_MSG[violation].format(where=where)
-
-
-def command_qos_resolve_message(violation: str, interface: str) -> str:
-    return _COMMAND_QOS_RESOLVE_MSG[violation].format(interface=interface)
-
-
-# ---------------------------------------------------------------------------
-# QoS 프로파일 참조 — 문자열 참조와 인라인 맵의 'profile' 베이스 모두 검사
-# ---------------------------------------------------------------------------
-
 
 def undefined_qos_ref(
     value: Any, names: Collection[str], *, empty_base_violates: bool
@@ -244,23 +159,6 @@ def _effective_qos_dict(value: Any, profiles: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _check_command_qos(cfg: dict[str, Any]) -> None:
-    """command 퍼블리셔는 MANUAL_BY_TOPIC liveliness나 유한 deadline을 요구하면
-    안 된다 — IPE에는 assert_liveliness 주기가 없어서 그런 오퍼는 구조적으로
-    전달 불가. 술어는 rules.command_qos_violation(resolver와 공유)."""
-    profiles = cfg.get("qos_profiles") or {}
-    default_cmd_qos = (cfg.get("defaults") or {}).get("topic_command", {}).get("qos")
-    for i, item in enumerate(cfg.get("bridge", {}).get("topics") or []):
-        if item.get("direction") != "command":
-            continue
-        eff = _effective_qos_dict(item.get("qos", default_cmd_qos), profiles)
-        violation = command_qos_violation(eff.get("liveliness"), eff.get("deadline_ms"))
-        if violation:
-            raise QoSConfigError(
-                command_qos_load_message(violation, f"bridge.topics[{i}] '{_label(item)}'")
-            )
-
-
 def _parse_qos_profiles(raw: dict[str, Any]) -> dict[str, QoSSpec]:
     out: dict[str, QoSSpec] = {}
     for name, d in raw.items():
@@ -321,4 +219,3 @@ def _action_qos(value: Any, profiles: dict[str, QoSSpec], interface: str) -> dic
 def validate_qos_config(config: dict[str, Any]) -> None:
     _check_qos_references(config)
     _check_qos_lease_and_history(config)
-    _check_command_qos(config)
