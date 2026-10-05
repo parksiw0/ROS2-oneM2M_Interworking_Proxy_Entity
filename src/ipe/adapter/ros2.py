@@ -106,9 +106,6 @@ class _ObserveState:
     seq: int = 0
     last_arrival_mono: float | None = None
     stale_flagged: bool = False
-    writer_activity: dict[str, tuple[float, float | None, bool | None]] = field(
-        default_factory=dict
-    )
     writer_lifespans: dict[str, int | None] = field(default_factory=dict)
     offered_peers: list[dict[str, Any]] = field(default_factory=list)
     events: list[str] = field(default_factory=list)
@@ -432,7 +429,7 @@ class GenericROS2Adapter:
                 severity,
                 {"event": ev, "interface": spec.interface, "robot": spec.robot_id},
             )
-        profile = build_qos_profile(resolved, activity_monitor=True)
+        profile = build_qos_profile(resolved)
 
         def callback(msg: Any, info: Any) -> None:
             self._on_observe_msg(key, msg, info)
@@ -451,14 +448,6 @@ class GenericROS2Adapter:
             offered_peers=[endpoint_to_peer(i, "pub") for i in infos],
             events=list(dict.fromkeys([*events, *strict_events])),
         )
-        if resolved.liveliness == "MANUAL_BY_TOPIC":
-            state = self.observes[key]
-            writer = (
-                next(iter(state.writer_lifespans))
-                if len(state.writer_lifespans) == 1
-                else "topicAggregate"
-            )
-            state.writer_activity[writer] = (time.monotonic(), None, None)
         log.info("observe bound: %s [%s] (%s)", spec.interface, spec.msg_type, spec.robot_id)
         return True
 
@@ -684,23 +673,6 @@ class GenericROS2Adapter:
                 writer_lifespan = min(finite) if finite else None
             source_ns = getattr(info, "source_timestamp", 0)
             source_time = source_ns / 1e9 if source_ns > 0 else None
-            if st.applied_qos.liveliness == "MANUAL_BY_TOPIC":
-                previous = st.writer_activity.get(writer)
-                st.writer_activity[writer] = (now_mono, source_time, True)
-                if previous is None or not previous[2]:
-                    self._event(
-                        "qosStatus",
-                        "info",
-                        {
-                            "event": "writerActivityAlive",
-                            "interface": st.spec.interface,
-                            "robot": st.spec.robot_id,
-                            "writer": writer,
-                            "monitor": "topicActivityApproximation",
-                            "sourceTimestamp": source_time,
-                            "writerAttribution": attribution,
-                        },
-                    )
             payload = parse_message(msg)
 
             # direction=both 자기 에코 억제 (모듈 docstring 참고)
@@ -1153,24 +1125,6 @@ class GenericROS2Adapter:
     def tick(self) -> None:
         now = time.monotonic()
         for observe_state in self.observes.values():
-            lease = observe_state.applied_qos.liveliness_lease_duration_ms
-            if observe_state.applied_qos.liveliness == "MANUAL_BY_TOPIC" and lease is not None:
-                for writer, (last, source, alive) in list(observe_state.writer_activity.items()):
-                    if alive is not False and (now - last) * 1000 >= lease:
-                        observe_state.writer_activity[writer] = (last, source, False)
-                        self._event(
-                            "qosStatus",
-                            "warning",
-                            {
-                                "event": "writerActivityLost",
-                                "interface": observe_state.spec.interface,
-                                "robot": observe_state.spec.robot_id,
-                                "writer": writer,
-                                "monitor": "topicActivityApproximation",
-                                "leaseDurationMs": lease,
-                                "sourceTimestamp": source,
-                            },
-                        )
             thr = observe_state.spec.stale_after_ms
             if not thr or observe_state.stale_flagged or observe_state.last_arrival_mono is None:
                 continue

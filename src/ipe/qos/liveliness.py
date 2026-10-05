@@ -40,8 +40,6 @@ def value(spec):
 
 
 def mapping(spec=None, direction="observe"):
-    if spec is not None and spec.liveliness == "MANUAL_BY_TOPIC" and direction == "observe":
-        return {"handler": "topicActivityApproximation", "result": "APPROXIMATED"}
     return {"handler": "ros2EndpointEvent", "result": "APPLIED_AT_ROS2_ENDPOINT"}
 
 

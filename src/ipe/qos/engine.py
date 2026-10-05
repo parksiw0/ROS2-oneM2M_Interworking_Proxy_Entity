@@ -97,8 +97,6 @@ def strictness_guard(spec, offered, mode):
         return spec, []
     demoted, events = spec, []
     for policy in (rlb, drb, liv):
-        if policy is liv and spec.liveliness == "MANUAL_BY_TOPIC":
-            continue
         selected, strict = policy.guard(offered, getattr(spec, policy.FIELD))
         if strict:
             events.append("strict" + policy.FIELD.title())
@@ -107,11 +105,7 @@ def strictness_guard(spec, offered, mode):
     if strict:
         events.append("strictDeadline")
         demoted = replace(demoted, deadline_ms=value)
-    value, strict = (
-        (spec.liveliness_lease_duration_ms, False)
-        if spec.liveliness == "MANUAL_BY_TOPIC"
-        else liv.guard_lease(offered, spec.liveliness_lease_duration_ms)
-    )
+    value, strict = liv.guard_lease(offered, spec.liveliness_lease_duration_ms)
     if strict:
         events.append("strictLease")
         demoted = replace(demoted, liveliness_lease_duration_ms=value)
