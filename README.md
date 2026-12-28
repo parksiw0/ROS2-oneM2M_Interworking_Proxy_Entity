@@ -101,3 +101,7 @@ mypy main.py src
 ```
 
 실제 DDS 연결, QoS 이벤트와 CSE 저장·만료 동작은 로봇과 CSE를 실행한 환경에서 확인합니다.
+
+## 라이선스
+
+이 프로젝트는 [BSD 3-Clause License](LICENSE)로 배포됩니다.
