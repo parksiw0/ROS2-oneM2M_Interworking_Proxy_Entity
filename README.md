@@ -1,24 +1,48 @@
-# ROS 2 ↔ oneM2M IPE
+# ROS 2 ↔ oneM2M Interworking Proxy Entity
 
-ROS 2의 토픽·서비스·액션을 자동 발견하고 oneM2M CSE와 연결하는 브리지입니다.
-토픽 데이터를 oneM2M 리소스로 저장하고, oneM2M 요청을 ROS 2 토픽 발행·서비스 호출·액션 실행으로 전달합니다.
+The Interworking Proxy Entity (IPE) connects ROS 2 nodes to a oneM2M Common Services Entity (CSE).
+It discovers topics, services, and actions on the ROS graph and registers as a oneM2M Application
+Entity (AE). A oneM2M application can read sensor data, call a ROS service, or send and cancel
+an action goal. ROS nodes can also call services and actions handled by a oneM2M application.
 
-실행 설정은 [config.py](config.py)에서 관리하며, 변경한 값은 IPE를 다시 시작하면 적용됩니다.
+The IPE uses **TR-0079 Approach A**. It preserves ROS namespaces as nested oneM2M containers
+and stores JSON in content instances (CINs). For example, a message on `/demo/count` appears
+under `<AE>/d1/topics/demo/count/data`. Its decoded content has the original ROS fields,
+such as `{"data": 42}`.
 
-## 실행 환경
+[Compatibility](#compatibility) · [Quick start](#quick-start) · [Configuration](#configuration) · [Interface mapping](#interface-mapping) · [Topic QoS](#topic-qos)
 
-- Python 3.10 이상, ROS 2 Humble, Fast DDS 또는 Cyclone DDS
-- oneM2M CSE(tinyIoT), HTTP 또는 MQTT 통신
-- PostgreSQL 또는 SQLite 상태 저장소
+## Compatibility
 
-연결할 ROS 인터페이스의 메시지·서비스·액션 타입 패키지가 IPE 실행 환경에도 설치되어 있어야 합니다.
-TurtleBot3를 사용하는 경우 `ros-humble-turtlebot3-msgs`가 필요합니다.
+| Component | Supported setup |
+| --- | --- |
+| Runtime | ROS 2 Humble on Linux. The native setup below uses Ubuntu 22.04 and Python 3.10. |
+| DDS middleware | Fast DDS (`rmw_fastrtps_cpp`) or Cyclone DDS (`rmw_cyclonedds_cpp`) |
+| oneM2M | HTTP or MQTT, verified with [tinyIoT](https://github.com/parksiw0/tinyIoT/tree/feature/node) |
+| IPE state and retry queue | PostgreSQL (default) or SQLite, independent of the CSE database |
+| Deployment | Native Python or Docker with the included [Dockerfile](Dockerfile) |
 
-## 실행
+Install the ROS interface packages used by your nodes in the IPE environment. For example,
+TurtleBot3 interfaces require `ros-humble-turtlebot3-msgs`. Source any workspace that provides
+custom interfaces before starting the IPE. For services and actions, use the same DDS
+implementation on both sides. In mixed DDS deployments, topics can work while service calls time out.
 
-1. ROS 2 로봇과 oneM2M CSE를 실행합니다.
-2. `config.py`에서 CSE 주소, 로봇과 동일한 DDS 도메인, 상태 DB 접속 정보를 설정합니다.
-3. 저장소 루트에서 의존성을 설치하고 실행합니다.
+| Interface | D1 · ROS 2 provides the interface | D2 · oneM2M provides the interface |
+| --- | --- | --- |
+| Topic | The IPE subscribes and writes each message to the CSE. | The IPE reads new CINs and publishes ROS messages. |
+| Service | The IPE calls an existing ROS server for the requesting AE. | The IPE hosts a ROS server and forwards calls to a responding AE. |
+| Action | The IPE sends goals to an existing ROS server and records progress. | The IPE hosts a ROS action server and relays goals, feedback, cancellations, and results. |
+
+## Quick start
+
+This example sends an integer from ROS 2 to a local tinyIoT CSE over HTTP. It uses SQLite
+for the IPE and requires no robot or PostgreSQL server. Start tinyIoT with CSE base `TinyIoT`
+at `http://127.0.0.1:3000`. The CSE must allow AE registration and client-assigned CIN names.
+
+### 1. Install the IPE
+
+Run these commands from the repository root. The native setup requires ROS 2 Humble,
+`python3-venv`, and `std_msgs`. The virtual environment uses system packages so it can import `rclpy`.
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -26,82 +50,165 @@ python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip
 python3 -m pip install -e .
+```
+
+### 2. Configure a single topic
+
+In [config.py](config.py), change the **existing** `OBSERVE_ONLY` assignment near the top
+to `True` before Python builds `CONFIG`. Keep `RUN_MODE = "run"` and `RESET_AE = False`.
+Set the following entries in `CONFIG`, leaving other settings at their defaults.
+
+| Entry | Value for this example |
+| --- | --- |
+| `CONFIG["storage"]["backend"]` | `"sqlite"` |
+| `CONFIG["discovery"]["domain_id"]` | `76` |
+| `CONFIG["discovery"]["allow"]` | `["/demo/count"]` |
+| `CONFIG["notification_server"]["host"]` | `"127.0.0.1"` |
+
+### 3. Start the publisher and bridge
+
+In a second terminal, publish one message per second. Keep the publisher running during discovery.
+
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=76 ROS_LOCALHOST_ONLY=1
+ros2 topic pub -r 1 /demo/count std_msgs/msg/Int32 '{data: 42}'
+```
+
+Back in the first terminal, start the bridge with the virtual environment active.
+
+```bash
+export ROS_LOCALHOST_ONLY=1
 python3 main.py
 ```
 
-가상환경 생성에는 `python3-venv`가 필요합니다. 이후 실행할 때는 ROS 2 환경과 `.venv`를 활성화한 뒤
-`python3 main.py`를 실행합니다.
-
-Docker로 실행하려면 `config.py`의 `USE_DOCKER = True`를 설정하고 같은 명령을 실행합니다.
-기본 이미지 `ipe:humble`은 없거나 Dockerfile이 변경되면 자동으로 빌드됩니다.
-MQTT를 사용하려면 `python3 -m pip install -e ".[mqtt]"`로 추가 의존성을 설치하고 CSE·MQTT 접속 정보를 설정합니다.
-
-## 설정
-
-| 항목 | 용도 |
-|---|---|
-| `RUN_MODE` | `run`: 브리지 실행, `discover`: ROS graph 조회, `explain`: 연결 계획 출력, `bootstrap`: CSE 리소스 초기 구성 |
-| `OBSERVE_ONLY` | `True`이면 기본 토픽 명령·서비스·액션 제어 비활성화 |
-| `CONFIG["cse"]` | 통신 방식, CSE 주소·이름, AE, HTTP·MQTT 접속 정보 |
-| `CONFIG["discovery"]` | DDS 도메인, RMW 구현, 인터페이스 허용·제외 규칙, 재발견 주기 |
-| `CONFIG["storage"]` | 상태 DB와 영속 대기열 설정 |
-| `CONFIG["qos_profiles"]` | 이름으로 재사용하는 QoS 프로파일 |
-| `CONFIG["defaults"]` | 토픽·서비스·액션의 기본 QoS와 제어 정책 |
-| `CONFIG["bridge"]` | 개별 인터페이스에 적용할 예외 규칙 |
-| `CONFIG["policy"]` | QoS 호환성 처리, 보관 상한, 신선도·이벤트 정책 |
-
-기본 상태 DB는 PostgreSQL입니다. SQLite를 사용하려면 `CONFIG["storage"]["backend"] = "sqlite"`로 설정하고
-`state_db`에 파일 경로를 지정합니다. PostgreSQL 접속 정보와 비밀번호 파일 경로도 `config.py`에서 관리합니다.
-
-## QoS 적용
-
-토픽의 관찰(`observe`) 방향은 ROS 2 → oneM2M, 명령(`command`) 방향은 oneM2M → ROS 2입니다.
-관찰 QoS를 생략하면 `sensor_data` 프로파일을 기준으로 발견한 publisher QoS에 맞춰 자동 조정합니다.
-개별 규칙에서 명시한 필드는 요청값으로 유지하며, 명령 기본 QoS는 `command` 프로파일을 사용합니다.
-
-| 정책 | 적용 방식 |
-|---|---|
-| RELIABILITY | DDS의 BEST_EFFORT·RELIABLE을 적용합니다. RELIABLE 샘플은 CSE 전송 전에 영속 대기열에 기록하고 실패 시 재시도합니다. BEST_EFFORT 샘플은 한 번 전송합니다. |
-| DURABILITY | DDS의 VOLATILE·TRANSIENT_LOCAL을 적용합니다. DDS Writer 캐시와 CSE 리소스 저장은 각각 별도로 유지됩니다. |
-| HISTORY | 데이터 container(CNT)의 `mni`를 KEEP_LAST의 `depth` 또는 KEEP_ALL의 `history_keep_all_limit`으로 설정합니다. 기본 `latest` CNT에도 적용합니다. |
-| DEADLINE | 실제 DDS deadline 위반 이벤트를 상태 contentInstance(CIN)에 기록합니다. |
-| LIFESPAN | 유효한 DDS 발행 시각을 기준으로 데이터 CIN의 만료 시각 `et`를 설정합니다. 발행 시각을 사용할 수 없으면 IPE 수신 시각을 사용합니다. |
-| LIVELINESS | AUTOMATIC·MANUAL_BY_TOPIC 모두 실제 DDS 이벤트를 사용하고, 관찰 방향의 `livelinessChanged`와 `alive_count`·`not_alive_count`를 상태 CIN에 기록합니다. |
-
-`policy.qos_strictness`는 관찰 QoS가 publisher와 호환되지 않을 때 `reject`로 연결을 거부하거나
-`demote`로 호환 가능한 값으로 조정합니다. MANUAL_BY_TOPIC에는 publisher와 호환되는 유한
-`liveliness_lease_duration_ms`가 필요합니다.
-
-DDS와 oneM2M의 보관·전송 의미는 다릅니다. KEEP_ALL도 CSE에서는 설정된 개수로 제한되며,
-데이터 flexContainer(FCNT)에는 샘플별 만료를 적용할 수 없습니다. 원격 HISTORY·depth를 발견할 수 없으면
-설정 기본값을 유지하고 `historyDiscoveryUnavailable` 상태를 기록합니다.
-명령은 CIN 만료 시각, LIFESPAN, `command.max_age_ms`를 검사한 뒤 ROS에 발행합니다.
-
-## 소스 구조
-
-```text
-config.py          실행 설정
-main.py            네이티브 / Docker 실행 진입점
-Dockerfile         ROS 2 Humble 실행 이미지
-pyproject.toml     패키지·의존성·개발 도구 설정
-src/ipe/
-├── adapter/       ROS 2 연동·메시지 변환·RMW 선택
-├── qos/           정책별 판단·설정 검증·oneM2M 매핑
-├── core/          공통 자료형·데이터 파이프라인·명령·트랜잭션
-├── onem2m/        HTTP·MQTT 통신·CSE 리소스 관리
-└── runtime/       자동 발견·연결 계획·송수신·복구·상태 저장
-```
-
-## 개발 검사
+Wait for `IPE running` and at least one published message. In a third terminal, retrieve
+the latest CIN from the CSE and decode its `con` field.
 
 ```bash
-python3 -m pip install -e ".[dev]"
-ruff check --no-cache main.py src config.py
-mypy main.py src
+curl -fsS -H 'X-M2M-Origin: Cros2-ipe' -H "X-M2M-RI: read-$(date +%s%N)" \
+  -H 'X-M2M-RVI: 3' http://127.0.0.1:3000/TinyIoT/ros2-ipe/d1/topics/demo/count/data/la \
+  | python3 -c 'import json, sys; print(json.loads(sys.stdin.read())["m2m:cin"]["con"])'
 ```
 
-실제 DDS 연결, QoS 이벤트와 CSE 저장·만료 동작은 로봇과 CSE를 실행한 환경에서 확인합니다.
+The expected output is `{"data": 42}`. Press Ctrl+C in the bridge and publisher terminals to stop them.
 
-## 라이선스
+To connect a robot on another host, run `unset ROS_LOCALHOST_ONLY`, match the robot's DDS
+domain, and replace the example topic filter with the interfaces you want to expose.
+In a new terminal, source `/opt/ros/humble/setup.bash` and `.venv/bin/activate` before running
+`python3 main.py` again.
 
-이 프로젝트는 [BSD 3-Clause License](LICENSE)로 배포됩니다.
+## Configuration
+
+Edit [config.py](config.py) and restart the IPE to apply changes. Run `python3 main.py`
+without arguments. The IPE reads the domain and middleware settings from this file.
+For example, `discovery.domain_id` refers to `CONFIG["discovery"]["domain_id"]` and
+defaults to `30`. It overrides the shell's `ROS_DOMAIN_ID` for the IPE process.
+
+### Startup and discovery
+
+| Setting | Effect |
+| --- | --- |
+| `RUN_MODE = "discover"` | List ROS interfaces and types, then exit. |
+| `RUN_MODE = "explain"` | Preview the resolved paths, directions, and QoS without provisioning the CSE. |
+| `RUN_MODE = "bootstrap"` | Register the AE, discover interfaces, provision CSE resources, then exit. |
+| `RUN_MODE = "run"` | Start the bridge and follow ROS graph changes. |
+| `USE_DOCKER = True` | Build or reuse `ipe:humble` and run with host networking and IPC. The launcher mounts the repository at `/ws`. |
+| `OBSERVE_ONLY = True` | Disable topic commands and D1 service and action calls by default. Review explicit overrides and keep the D2 server lists empty for a read-only deployment. |
+
+The default `OBSERVE_ONLY = False` enables control for eligible interfaces. Use `"explain"`
+to review the selected interfaces before connecting to hardware.
+
+> **Keep `RESET_AE = False` to preserve data.** Setting it to `True` requests deletion of
+> the existing AE and its children before `run` or `bootstrap`.
+
+The default `discovery.mode` is `"auto-expose"`. Use `allow` and `deny` to filter discovered
+names, for example `["/robot1/**"]`. Explicit names in `CONFIG["bridge"]` take precedence
+over these filters. Use `"config-only"` for a fixed list with a name and type for each interface.
+
+Leave `discovery.rmw_implementation` empty for automatic DDS selection. If several vendors
+are present, select one explicitly. For Cyclone DDS, `discovery.ros_peer` can specify a peer IP.
+Graph events trigger updates immediately. The default `refresh_sec` of 5 adds a periodic recheck.
+
+### CSE connection and storage
+
+- **HTTP** uses `CONFIG["cse"]["endpoint"]` for the CSE address and `cse_base` for its resource name.
+  For a remote CSE, set `CONFIG["cse"]["poa"]` to the IPE callback URL reachable from the CSE,
+  for example `"http://192.168.1.20:5050"`. Bind `notification_server.host` to a reachable local
+  address. The HTTP listener exposes `/healthz` for reachability and `/diag` for bindings and queues.
+- **MQTT** requires `python3 -m pip install -e ".[mqtt]"` for native installs. Set `cse.protocol`
+  to `"mqtt"` and configure `cse.mqtt.host`, `port`, and `client_id`. Supply the CSE identifier
+  in `cse.cse_id`. For the tinyIoT example, `cse_id` is `"tinyiot"` and `cse_base` is `"TinyIoT"`.
+  When both clients use a local broker, use `localhost` for the IPE and `127.0.0.1` for tinyIoT
+  so tinyIoT opens a separate notification connection.
+- **PostgreSQL** uses `storage.dsn` and `storage.schema`. Create the database and grant the IPE
+  user permission to create the schema and tables. The default password file is
+  `.ipe-postgres-password` next to `config.py`. Keep credentials out of version control.
+- **SQLite** uses `storage.state_db`, which defaults to `ipe_state.db`. Keep this file across
+  restarts to recover pending deliveries.
+
+## Interface mapping
+
+Each interface has a `meta` container for its type and availability. The IPE writes a new
+metadata CIN when an interface becomes `AVAILABLE` or `UNAVAILABLE`.
+
+| Path below the AE | Child containers | Content |
+| --- | --- | --- |
+| `{d1,d2}/topics/<name>` | `meta`, `data` | ROS message fields as JSON |
+| `{d1,d2}/services/<name>` | `meta`, `req`, `res` | A UUID v4 `requestID` and `data`, or `error` on failure |
+| `{d1,d2}/actions/<name>` | `meta`, `greq`, `gres`, `stat`, `fbck`, `creq`, `cres`, `rslt` | Goal requests and replies, status snapshots, feedback, cancellation, and results |
+
+D2 services and actions require an explicit server entry and a responding AE. For example,
+add the following after the `CONFIG` dictionary to expose a ROS service. Replace `CBuilding`
+with the identifier of the AE that handles the requests.
+
+```python
+CONFIG["d2"]["services"] = [
+    {
+        "name": "/building/set_light",
+        "type": "std_srvs/srv/SetBool",
+        "responder": "CBuilding",
+        "timeout_ms": 5000,
+    }
+]
+```
+
+The AE reads `d2/services/building/set_light/req` and writes a reply with the same `requestID`
+to `d2/services/building/set_light/res`. Restrict writes to the response containers with CSE
+access policies. For actions, use `CONFIG["d2"]["actions"]` with an action type and separate
+`goal_timeout_ms`, `cancel_timeout_ms`, and `result_timeout_ms` values.
+
+## Topic QoS
+
+The IPE applies QoS to ROS endpoints and publishes policy information in `meta`.
+Use `CONFIG["qos_profiles"]` for reusable profiles and `CONFIG["bridge"]["topics"]` for
+per-topic overrides. Observation starts from `sensor_data` and adapts to discovered publishers.
+The default command profile is `command`.
+
+| Policy | IPE behavior |
+| --- | --- |
+| Reliability | Queue reliable samples persistently for retries. Attempt best-effort delivery once. |
+| Durability | Apply `VOLATILE` or `TRANSIENT_LOCAL` on DDS and guard against replaying old commands. |
+| History | Set the `data` container's `mni` to the `KEEP_LAST` depth or the configured `history_keep_all_limit` for `KEEP_ALL`. |
+| Deadline | Report missed deadlines when the selected middleware exposes the event. |
+| Lifespan | Set CIN expiration (`et`) and check freshness before retries or ROS publication. |
+| Liveliness | Monitor DDS liveliness events and support `AUTOMATIC` and `MANUAL_BY_TOPIC`. |
+
+Set `policy.qos_strictness` to `"reject"` (default) to refuse incompatible observation QoS
+or `"demote"` to adapt it to the publisher. For `MANUAL_BY_TOPIC`, specify a compatible
+finite `liveliness_lease_duration_ms`. The IPE also checks `defaults.topic_command.command.max_age_ms`
+before publishing commands. The default age limit is 5 seconds.
+
+## Project structure
+
+| Path | Purpose |
+| --- | --- |
+| [main.py](main.py) · [config.py](config.py) | Launcher and deployment settings |
+| [adapter](src/ipe/adapter/) | ROS 2 endpoints, message conversion, and DDS selection |
+| [core](src/ipe/core/) · [qos](src/ipe/qos/) | Message processing, goal tracking, and QoS policies |
+| [onem2m](src/ipe/onem2m/) | HTTP and MQTT clients, CSE resources, and notifications |
+| [runtime](src/ipe/runtime/) | Discovery, interface mapping, persistent state, and recovery |
+
+## License
+
+[BSD 3-Clause](LICENSE)
