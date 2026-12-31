@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from queue import Empty
 from typing import Any
 
@@ -21,12 +21,15 @@ from ipe.core.vocab import (  # 정본은 vocab — 재export(기존 import 경�
     CLASS_TERMINAL,
     OUTBOUND_CLASSES,
 )
+from ipe.runtime.scheduling import ReadyIndex
 
 
 class ProvisioningQueue:
     """Keep one pending job per kind; newer graph snapshots replace older ones."""
 
-    KINDS = frozenset({"recover", "reconcile", "catchup", "reconcile_discovery", "remove_interfaces", "cleanup"})
+    KINDS = frozenset(
+        {"recover", "reconcile", "catchup", "reconcile_discovery", "remove_interfaces", "cleanup"}
+    )
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
@@ -131,8 +134,55 @@ def _derive_order_key(op: Any) -> Hashable:
     return (robot, interface)
 
 
+class _OutboundLane:
+    """FIFO entries plus a heap of unblocked interface heads."""
+
+    def __init__(self, active: set[Hashable]) -> None:
+        self.entries: OrderedDict[int, tuple[Any, Hashable]] = OrderedDict()
+        self.streams: dict[Hashable, OrderedDict[int, None]] = {}
+        self.ready = ReadyIndex()
+        self.active = active
+
+    def refresh(self, key: Hashable) -> None:
+        stream = self.streams.get(key)
+        if not stream or key in self.active:
+            self.ready.discard(key)
+        else:
+            self.ready.set(key, next(iter(stream)))
+
+    def put(self, sequence: int, op: Any) -> None:
+        key = _derive_order_key(op)
+        previous = self.entries.get(sequence)
+        if previous is not None:
+            if previous[1] == key:
+                self.entries[sequence] = op, key
+                return
+            self._remove_from_stream(sequence, previous[1])
+        self.entries[sequence] = op, key
+        stream = self.streams.setdefault(key, OrderedDict())
+        out_of_order = bool(stream) and sequence < next(reversed(stream))
+        stream[sequence] = None
+        # Explicit coalescing keys may change interface identity. Preserve the
+        # original FIFO position even in that uncommon case.
+        if out_of_order:
+            self.streams[key] = OrderedDict.fromkeys(sorted(stream))
+        self.refresh(key)
+
+    def _remove_from_stream(self, sequence: int, key: Hashable) -> None:
+        stream = self.streams[key]
+        del stream[sequence]
+        if not stream:
+            del self.streams[key]
+        self.refresh(key)
+
+    def pop(self, sequence: int) -> Any:
+        op, key = self.entries.pop(sequence)
+        self._remove_from_stream(sequence, key)
+        return op
+
+
 class OutboundQueue:
-    """클래스별 정책 + get 시 클래스 우선순위를 가진 유한 아웃바운드 큐."""
+    """Bounded priority/FIFO queue indexed by ready interface, not backlog length."""
 
     def __init__(
         self,
@@ -140,6 +190,8 @@ class OutboundQueue:
         *,
         terminal_maxsize: int | None = None,
         bulk_maxsize: int | None = None,
+        notify: Callable[[], None] | None = None,
+        released: Callable[[Hashable], None] | None = None,
     ) -> None:
         if maxsize < 1:
             raise ValueError("maxsize must be >= 1")
@@ -149,132 +201,135 @@ class OutboundQueue:
         if self._terminal_maxsize < 1 or self._bulk_maxsize < 1:
             raise ValueError("queue sizes must be >= 1")
         self._cond = threading.Condition()
-        self._terminal: deque[Any] = deque()
-        self._latest: OrderedDict[Hashable, Any] = OrderedDict()
-        self._bulk: deque[Any] = deque()
-        self._dropped = {CLASS_OBSERVE_BULK: 0, CLASS_OBSERVE_LATEST: 0}
         self._active_keys: set[Hashable] = set()
+        self._terminal = _OutboundLane(self._active_keys)
+        self._latest = _OutboundLane(self._active_keys)
+        self._bulk = _OutboundLane(self._active_keys)
+        self._lanes = (self._terminal, self._latest, self._bulk)
+        self._latest_by_key: dict[Hashable, int] = {}
+        self._latest_keys: dict[int, Hashable] = {}
+        self._sequence = 0
+        self._dropped = {CLASS_OBSERVE_BULK: 0, CLASS_OBSERVE_LATEST: 0}
+        self._notify = notify or (lambda: None)
+        self._released = released or (lambda _key: None)
 
     def put(self, op: Any, class_: str, key: Hashable | None = None) -> bool:
-        """클래스 정책에 따른 논블로킹 put.
-
-        False는 TERMINAL 포화 시에만 반환된다(호출자가 스풀링).
-        OBSERVE_LATEST는 병합 키 필수: 명시적 `key` 또는 op의
-        (robot_id/robot, interface, view) 필드에서 유도.
-        """
+        """Keep class priority, latest coalescing positions, and oldest-drop policy."""
         if class_ not in OUTBOUND_CLASSES:
             raise ValueError(f"unknown outbound class: {class_!r}")
         with self._cond:
+            self._sequence += 1
+            sequence = self._sequence
             if class_ == CLASS_TERMINAL:
-                if len(self._terminal) >= self._terminal_maxsize:
+                if len(self._terminal.entries) >= self._terminal_maxsize:
                     return False
-                self._terminal.append(op)
+                lane = self._terminal
             elif class_ == CLASS_OBSERVE_LATEST:
                 if key is None:
                     key = _derive_latest_key(op)
                 if key is None:
-                    raise ValueError(
-                        "OBSERVE_LATEST op needs a coalesce key "
-                        "(explicit or robot/interface/view fields)"
-                    )
-                # 기존 키를 교체해도 큐 내 위치는 유지된다(dict 삽입 순서
-                # 의미론) — 병합이 특정 키를 굶기지 못한다.
-                if key not in self._latest and len(self._latest) >= self._latest_maxsize:
-                    self._latest.popitem(last=False)
-                    self._dropped[CLASS_OBSERVE_LATEST] += 1
-                self._latest[key] = op
-            else:  # CLASS_OBSERVE_BULK
-                if len(self._bulk) >= self._bulk_maxsize:
-                    self._bulk.popleft()
-                    self._dropped[CLASS_OBSERVE_BULK] += 1
-                self._bulk.append(op)
+                    raise ValueError("OBSERVE_LATEST op needs a coalesce key")
+                lane = self._latest
+                if key in self._latest_by_key:
+                    sequence = self._latest_by_key[key]
+                else:
+                    if len(lane.entries) >= self._latest_maxsize:
+                        self._pop(lane, next(iter(lane.entries)))
+                        self._dropped[class_] += 1
+                    self._latest_by_key[key] = sequence
+                    self._latest_keys[sequence] = key
+            else:
+                lane = self._bulk
+                if len(lane.entries) >= self._bulk_maxsize:
+                    self._pop(lane, next(iter(lane.entries)))
+                    self._dropped[class_] += 1
+            lane.put(sequence, op)
             self._cond.notify()
-            return True
+        self._notify()
+        return True
 
-    def get(self, timeout: float | None = None) -> Any:
-        """TERMINAL > LATEST > BULK 우선순위로 pop, 클래스 내 FIFO.
+    def _pop(self, lane: _OutboundLane, sequence: int) -> Any:
+        op = lane.pop(sequence)
+        if lane is self._latest:
+            del self._latest_by_key[self._latest_keys.pop(sequence)]
+        return op
 
-        타임아웃 시 queue.Empty를 던진다.
-        """
+    def _take(self, timeout: float | None, *, claim: bool) -> Any:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
             while True:
-                if self._terminal:
-                    return self._terminal.popleft()
-                if self._latest:
-                    _, op = self._latest.popitem(last=False)
-                    return op
-                if self._bulk:
-                    return self._bulk.popleft()
-                if deadline is None:
-                    self._cond.wait()
-                else:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not self._cond.wait(remaining):
-                        if self._terminal or self._latest or self._bulk:
+                for lane in self._lanes:
+                    if claim:
+                        if not lane.ready:
                             continue
-                        raise Empty
+                        key, sequence = lane.ready.peek()
+                    else:
+                        if not lane.entries:
+                            continue
+                        sequence = next(iter(lane.entries))
+                    op = self._pop(lane, int(sequence))
+                    if claim:
+                        self._reserve(_derive_order_key(op))
+                    return op
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise Empty
+                self._cond.wait(remaining)
+
+    def get(self, timeout: float | None = None) -> Any:
+        """Pop by class priority/FIFO without reserving an interface (shutdown)."""
+        return self._take(timeout, claim=False)
 
     def get_nowait(self) -> Any:
         return self.get(timeout=0)
 
     def claim(self, timeout: float | None = None) -> Any:
-        """Claim the next operation while serializing each robot interface."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        with self._cond:
-            while True:
-                op = self._pop_claimable()
-                if op is not None:
-                    self._active_keys.add(_derive_order_key(op))
-                    return op
-                if deadline is None:
-                    self._cond.wait()
-                else:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not self._cond.wait(remaining):
-                        op = self._pop_claimable()
-                        if op is not None:
-                            self._active_keys.add(_derive_order_key(op))
-                            return op
-                        raise Empty
+        return self._take(timeout, claim=True)
 
-    def _pop_claimable(self) -> Any | None:
-        for index, op in enumerate(self._terminal):
-            if _derive_order_key(op) not in self._active_keys:
-                del self._terminal[index]
-                return op
-        for key, op in self._latest.items():
-            if _derive_order_key(op) not in self._active_keys:
-                # Return immediately after deletion; do not advance the iterator.
-                del self._latest[key]
-                return op
-        for index, op in enumerate(self._bulk):
-            if _derive_order_key(op) not in self._active_keys:
-                del self._bulk[index]
-                return op
-        return None
+    def _reserve(self, key: Hashable) -> None:
+        self._active_keys.add(key)
+        for lane in self._lanes:
+            lane.ready.discard(key)
 
-    def try_claim(self, op: Any) -> bool:
-        """Reserve an interface for spool replay without enqueuing another copy."""
+    def try_claim_key(self, key: Hashable) -> bool:
         with self._cond:
-            key = _derive_order_key(op)
             if key in self._active_keys:
                 return False
-            self._active_keys.add(key)
+            self._reserve(key)
             return True
 
-    def release(self, op: Any) -> None:
+    def try_claim(self, op: Any) -> bool:
+        return self.try_claim_key(_derive_order_key(op))
+
+    def release_key(self, key: Hashable) -> None:
         with self._cond:
-            self._active_keys.discard(_derive_order_key(op))
+            self._active_keys.discard(key)
+            for lane in self._lanes:
+                lane.refresh(key)
             self._cond.notify_all()
+        # Never call back into the spool scheduler while holding the queue lock.
+        self._released(key)
+        self._notify()
+
+    def release(self, op: Any) -> None:
+        self.release_key(_derive_order_key(op))
+
+    def _depths(self) -> dict[str, int]:
+        return dict(
+            zip(
+                (CLASS_TERMINAL, CLASS_OBSERVE_LATEST, CLASS_OBSERVE_BULK),
+                (len(lane.entries) for lane in self._lanes),
+                strict=True,
+            )
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._cond:
+            return {"outbound": self._depths(), "outbound_inflight": len(self._active_keys)}
 
     def depths(self) -> dict[str, int]:
         with self._cond:
-            return {
-                CLASS_TERMINAL: len(self._terminal),
-                CLASS_OBSERVE_LATEST: len(self._latest),
-                CLASS_OBSERVE_BULK: len(self._bulk),
-            }
+            return self._depths()
 
     def dropped_counters(self) -> dict[str, int]:
         with self._cond:
@@ -282,8 +337,8 @@ class OutboundQueue:
 
     def empty(self) -> bool:
         with self._cond:
-            return not (self._terminal or self._latest or self._bulk)
+            return not any(lane.entries for lane in self._lanes)
 
     def idle(self) -> bool:
         with self._cond:
-            return not (self._terminal or self._latest or self._bulk or self._active_keys)
+            return not (self._active_keys or any(lane.entries for lane in self._lanes))

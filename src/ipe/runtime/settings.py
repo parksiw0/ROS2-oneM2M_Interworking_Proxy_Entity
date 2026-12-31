@@ -79,13 +79,16 @@ def _check_semantics(cfg: dict[str, Any]) -> None:
         if len(names) != len(set(names)):
             raise ConfigError(f"duplicate d2.{kind} name")
 
+    if cfg["discovery"]["refresh_sec"] <= 0:
+        raise ConfigError("TR-0079 §7.2.3 requires continuous ROS graph discovery")
+    if cfg.get("policy", {}).get("max_total_write_hz"):
+        raise ConfigError("TR-0079 §9.2.3 requires a CIN per message. Disable max_total_write_hz")
     _check_cse_protocol(cfg)
     storage = cfg["storage"]
     if storage["pool_max_size"] < storage["pool_min_size"]:
         raise ConfigError("storage.pool_max_size must be >= storage.pool_min_size")
     _check_patterns(cfg)
     _check_mode_semantics(cfg)
-    _check_filters_and_sampling(cfg)
     try:
         validate_qos_config(cfg)
     except QoSConfigError as exc:
@@ -167,39 +170,6 @@ def _check_mode_semantics(cfg: dict[str, Any]) -> None:
                 f"{where} '{_label(item)}': discovery.mode 'config-only' requires a "
                 f"'type' pin — the interface must work even when not discovered (§5.1)."
             )
-
-
-def _check_filters_and_sampling(cfg: dict[str, Any]) -> None:
-    defaults = cfg.get("defaults") or {}
-    bridge = cfg.get("bridge", {})
-
-    for i, item in enumerate(bridge.get("topics", []) or []):
-        where = f"bridge.topics[{i}]"
-        label = _label(item)
-        flt = item.get("filter")
-        if flt:
-            if flt["type"] == "anomaly" and not flt.get("fields"):
-                raise ConfigError(
-                    f"{where} '{label}' filter 'anomaly' requires 'fields' "
-                    f"(numeric fields to score)."
-                )
-            if flt["type"] == "delta" and "min_change" not in flt:
-                raise ConfigError(f"{where} '{label}' filter 'delta' requires 'min_change'.")
-        rep = item.get("representation")
-        dblock = defaults.get(
-            "topic_command" if item.get("direction") == "command" else "topic_observe", {}
-        )
-        if rep == "sampled" and "sample" not in item and "sample" not in dblock:
-            raise ConfigError(
-                f"{where} '{label}' has representation 'sampled' but no 'sample' "
-                f"block (and the defaults block has none)."
-            )
-    # defaults 블록 자체도 자기 정합적이어야 한다
-    tob = defaults.get("topic_observe") or {}
-    if tob.get("representation") == "sampled" and "sample" not in tob:
-        raise ConfigError(
-            "defaults.topic_observe: representation 'sampled' requires a 'sample' block."
-        )
 
 
 def _check_termination_invariant(cfg: dict[str, Any]) -> None:
@@ -304,6 +274,10 @@ CONFIG_SCHEMA: dict[str, Any] = {
         "schema": {
             "host": {"type": "string", "default": "0.0.0.0"},
             "port": {"type": "integer", "min": 1, "max": 65535, "default": 5050},
+            "workers": {"type": "integer", "min": 1, "max": 64, "default": 8},
+            "pending_requests": {"type": "integer", "min": 0, "default": 32},
+            "max_body_bytes": {"type": "integer", "min": 1, "default": 8388608},
+            "request_timeout_sec": {"type": "number", "min": 0.1, "default": 10.0},
         },
         "default": {},
     },

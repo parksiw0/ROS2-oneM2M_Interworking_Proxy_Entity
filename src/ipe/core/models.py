@@ -12,21 +12,7 @@ from typing import Any, Literal, TypedDict
 from ipe.qos.models import QoSSpec
 
 Direction = Literal["observe", "command", "both"]
-Representation = Literal["historical", "latest", "both", "sampled"]
-
-
-@dataclass(frozen=True)
-class SampleSpec:
-    rate_hz: float | None = None
-    min_interval_ms: int | None = None
-
-    @property
-    def interval_sec(self) -> float:
-        if self.min_interval_ms is not None:
-            return self.min_interval_ms / 1000.0
-        if self.rate_hz:
-            return 1.0 / self.rate_hz
-        return 0.0
+Representation = Literal["historical", "latest", "both"]
 
 
 @dataclass(frozen=True)
@@ -57,7 +43,6 @@ class TopicSpec:
     qos_explicit: bool = False
     qos_explicit_fields: frozenset[str] = field(default_factory=frozenset)
     command_qos: QoSSpec | None = None
-    sample: SampleSpec | None = None
     filter: dict[str, Any] | None = None
     stale_after_ms: int | None = None  # 신선도 워치독 — DDS lifespan과 별개
     source_ts: SourceTsSpec | None = None

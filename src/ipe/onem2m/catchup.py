@@ -16,8 +16,8 @@ from ipe.core.payload import ct_to_epoch, epoch_to_onem2m_ts
 
 log = logging.getLogger(__name__)
 
-# admission_fn(path_key, cin_ri, con, ct) -> 'ok'|'duplicate'|'overflow'|'invalid'|'denied'
-AdmissionFn = Callable[[str, str, dict[str, Any] | None, str | None, str | None], str]
+# admission_fn(path_key, cin_ri, con, ct, et, cr) -> 'ok'|'duplicate'|'overflow'|'invalid'|'denied'
+AdmissionFn = Callable[[str, str, dict[str, Any] | None, str | None, str | None, str | None], str]
 
 
 class CatchUpSweeper:
@@ -28,7 +28,7 @@ class CatchUpSweeper:
         # path_key -> 입력 리프 CNT의 절대 CSE 경로
         self.input_cnts: dict[str, str] = {}
         self._volatile_since: dict[str, float] = {}
-        self.timezone = "local"
+        self.timezone = "UTC"
 
     def register(self, path_key: str, cnt_path: str) -> None:
         self._initialize_marker(path_key)
@@ -100,7 +100,7 @@ class CatchUpSweeper:
             if marker is not None and ct is not None and ct < marker:
                 continue
             verdict = self.admission_fn(
-                path_key, cin.get("ri", ""), cin.get("con"), ct, cin.get("et")
+                path_key, cin.get("ri", ""), cin.get("con"), ct, cin.get("et"), cin.get("cr")
             )
             if verdict in ("overflow", "denied"):
                 break

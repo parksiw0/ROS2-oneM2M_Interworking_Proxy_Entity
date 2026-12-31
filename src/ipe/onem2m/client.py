@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import logging
 import random
+import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -22,6 +24,18 @@ if TYPE_CHECKING:
     from ipe.runtime.planning import ResolvedConfig
 
 log = logging.getLogger(__name__)
+
+delivery_deadline: ContextVar[float | None] = ContextVar("delivery_deadline", default=None)
+
+
+class DeliveryExpired(Exception):
+    """The fully prepared request expired before transport submission."""
+
+
+def check_delivery_deadline() -> None:
+    expires_at = delivery_deadline.get()
+    if expires_at is not None and time.time() >= expires_at:
+        raise DeliveryExpired("Lifespan elapsed before transport submission")
 
 
 @dataclass(frozen=True)
@@ -52,7 +66,7 @@ class CSESpec:
     endpoint: str  # http 바인딩 베이스 URL (mqtt면 빈 문자열)
     cse_base: str  # CSE 리소스 이름(CSE_BASE_NAME) — to 경로 루트
     ae_name: str
-    timezone: str = "local"  # ct 해석 기준: IANA timezone 또는 local
+    timezone: str = "UTC"  # ct 해석 기준: IANA timezone 또는 local
     protocol: str = "http"
     cse_id: str = ""  # MQTT 토픽 receiver(CSE_BASE_RI) — mqtt 필수
     origin: str = "CAdmin"
@@ -298,7 +312,7 @@ CSE_SETTINGS_FIELD = {
         "endpoint": {"type": "string", "required": False, "regex": r"^https?://.+"},
         "cse_base": {"type": "string", "required": True, "empty": False},
         # oneM2M 표준 UTC 또는 tinyIoT가 사용하는 CSE 로컬 ct 해석 기준.
-        "timezone": {"type": "string", "empty": False, "default": "local"},
+        "timezone": {"type": "string", "empty": False, "default": "UTC"},
         "ae_name": {"type": "string", "required": True, "empty": False},
         "protocol": {"type": "string", "allowed": ["http", "mqtt"], "default": "http"},
         # MQTT 토픽 receiver 세그먼트(CSE-ID / CSE_BASE_RI). cse_base(CSE 리소스

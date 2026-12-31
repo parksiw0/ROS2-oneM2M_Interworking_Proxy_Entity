@@ -18,7 +18,6 @@ from ipe.core.common import deep_merge as _deep_merge
 from ipe.core.models import (
     ActionSpec,
     CommandSafety,
-    SampleSpec,
     ServiceSpec,
     SourceTsSpec,
     TopicSpec,
@@ -335,12 +334,6 @@ def _robot_for(
 # ---------------------------------------------------------------------------
 
 
-def _sample(d: dict[str, Any] | None) -> SampleSpec | None:
-    if not d:
-        return None
-    return SampleSpec(rate_hz=d.get("rate_hz"), min_interval_ms=d.get("min_interval_ms"))
-
-
 def _source_ts(d: dict[str, Any] | None) -> SourceTsSpec | None:
     if not d:
         return None
@@ -416,7 +409,7 @@ def _mqtt_spec(cse_c: dict[str, Any]) -> MqttSpec:
 def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> ResolvedConfig:
     cse_c = config["cse"]
     protocol = cse_c.get("protocol", "http")
-    cse_timezone = cse_c.get("timezone", "local")
+    cse_timezone = cse_c.get("timezone", "UTC")
     if cse_timezone != "local":
         try:
             from zoneinfo import ZoneInfo
@@ -600,8 +593,6 @@ def _iter_candidates(kind, rules, discovered, ctx: _Ctx, dblock, check=None):
                 merged["direction"] = direction
         block = dblock(merged) if callable(dblock) else dblock
         merged = _deep_merge(block, merged)
-        if check is not None:
-            check(interface, merged)
         owners = (discovered or {}).get("owners", {}).get(kind, {}).get(interface, [])
         robot = _robot_for(
             merged,
@@ -634,17 +625,9 @@ def _resolve_topics(rules, discovered, ctx: _Ctx) -> list[TopicSpec]:
             return _deep_merge(observe, command_controls)
         return observe
 
-    def check(interface: str, merged: dict[str, Any]) -> None:
-        rep = merged.get("representation", _DISCOVERY_REPRESENTATION)
-        if rep == "sampled" and not merged.get("sample"):
-            raise ResolveError(
-                f"topic '{interface}': merged representation is 'sampled' but no "
-                f"'sample' block survives the merge (§18.4 ①)"
-            )
-
     out: list[TopicSpec] = []
     for interface, types, merged, _caps, src, robot, rel, leaf in _iter_candidates(
-        "topics", rules, discovered, ctx, dblock, check
+        "topics", rules, discovered, ctx, dblock
     ):
         direction = merged.get("direction", "observe")
         representation = merged.get("representation", _DISCOVERY_REPRESENTATION)
@@ -700,7 +683,6 @@ def _resolve_topics(rules, discovered, ctx: _Ctx) -> list[TopicSpec]:
                 qos_explicit="qos" in merged,
                 qos_explicit_fields=_explicit_qos_fields(raw_qos),
                 command_qos=command_qos,
-                sample=_sample(merged.get("sample")),
                 filter=merged.get("filter"),
                 stale_after_ms=stale,
                 source_ts=_source_ts(merged.get("source_ts")),
@@ -805,19 +787,12 @@ def _action_qos(value, profiles, interface):
 
 
 # Interface rule schema. Partial defaults must not inject per-interface defaults.
-SAMPLE_SCHEMA: dict[str, Any] = {
-    "rate_hz": {"type": "float", "min": 0.0},
-    "min_interval_ms": {"type": "integer", "min": 0},
-}
-
 FILTER_SCHEMA: dict[str, Any] = {
-    "type": {"type": "string", "allowed": ["delta", "anomaly"], "required": True},
-    "fields": {"type": "list", "schema": {"type": "string"}},
-    "min_change": {"type": "float", "min": 0.0},
-    "max_interval_ms": {"type": "integer", "min": 0},
+    "type": {"type": "string", "allowed": ["anomaly"], "required": True},
+    "fields": {"type": "list", "schema": {"type": "string"}, "required": True, "minlength": 1},
     # anomaly 전용(§7.4)
     "detector": {"type": "string", "allowed": ["isolation_forest", "mad"]},
-    "anomaly_mode": {"type": "string", "allowed": ["tag", "escalate", "suppress"]},
+    "anomaly_mode": {"type": "string", "allowed": ["tag", "escalate"]},
     "window": {"type": "integer", "min": 8},
     "retrain_every": {"type": "integer", "min": 1},
     "contamination": {"type": "float", "min": 0.001, "max": 0.5},
@@ -862,10 +837,9 @@ TOPIC_ITEM_SCHEMA: dict[str, Any] = {
     "direction": {"type": "string", "allowed": ["observe", "command", "both"]},
     "representation": {
         "type": "string",
-        "allowed": ["historical", "latest", "both", "sampled"],
+        "allowed": ["historical", "latest", "both"],
     },
     "qos": _QOS_FIELD,
-    "sample": {"type": "dict", "schema": SAMPLE_SCHEMA},
     "filter": {"type": "dict", "schema": FILTER_SCHEMA},
     "stale_after_ms": {"type": "integer", "min": 0},  # 신선도 워치독
     "source_ts": {"type": "dict", "schema": SOURCE_TS_SCHEMA},

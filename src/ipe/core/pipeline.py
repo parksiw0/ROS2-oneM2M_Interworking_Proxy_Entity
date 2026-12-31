@@ -1,9 +1,4 @@
-"""표현(representation) 기반 관측 파이프라인 (DESIGN §7.1, §9, §16.3, §17).
-
-representation만이 Op 구성을 결정하고, 경로는 프로비저닝이 채운 path_map에서
-가져온다 — 항목이 없으면 예외(조용한 드롭 없음). 필터·샘플러 게이트는
-ingest_ts로만 클럭한다(§16.4) — 메시지 내장 타임스탬프는 절대 쓰지 않는다.
-"""
+"""TR-0079 §9.2.3. One data CIN per live ROS sample, with separate diagnostics."""
 
 from __future__ import annotations
 
@@ -14,8 +9,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from ipe.core.anomaly import AnomalyGate
-from ipe.core.common import MinIntervalGate
-from ipe.core.filter import DeltaFilter
 from ipe.core.models import TopicIR, TopicSpec
 from ipe.core.payload import (
     epoch_to_onem2m_ts,
@@ -28,9 +21,6 @@ from ipe.core.vocab import (
     CLASS_OBSERVE_BULK as QUEUE_OBSERVE_BULK,
 )
 from ipe.core.vocab import (
-    CLASS_OBSERVE_LATEST as QUEUE_OBSERVE_LATEST,
-)
-from ipe.core.vocab import (
     CLASS_TERMINAL as QUEUE_TERMINAL,
 )
 from ipe.qos.lifespan import expires_at as sample_expiry
@@ -40,7 +30,6 @@ VIEWS_BY_REPRESENTATION: dict[str, tuple[str, ...]] = {
     "historical": ("history",),
     "latest": ("latest",),
     "both": ("history",),
-    "sampled": ("history",),
 }
 
 # tinyIoT는 크기 초과 요청을 응답 없이 버린다 — 64KiB에서 여유분을 뺀 값.
@@ -57,7 +46,7 @@ class Op:
     robot_id: str
     interface: str
     view: str  # "history" | "latest" | 게시물 종류
-    queue_class: str  # QUEUE_OBSERVE_LATEST | QUEUE_OBSERVE_BULK
+    queue_class: str  # QUEUE_OBSERVE_BULK | QUEUE_TERMINAL
     oversized: bool = False
     anomaly: dict[str, Any] | None = None
     rn: str | None = None  # 결정적 resourceName(멱등 게시) — 없으면 CSE 생성
@@ -65,9 +54,6 @@ class Op:
     et: str | None = None
     expires_at: float | None = None
     reliable: bool = False
-
-
-SamplingGate = MinIntervalGate  # 샘플링 = 키별 최소 간격 게이트의 별칭
 
 
 def _state_key(robot_id: str, interface: str) -> str:
@@ -90,8 +76,6 @@ class Pipeline:
         self.path_map = path_map
         self.large_payload_bytes = large_payload_bytes
         self.cse_timezone = cse_timezone
-        self.sampler = SamplingGate()
-        self.delta = DeltaFilter()
         self.anomaly = AnomalyGate()
 
     def add_spec(self, spec: TopicSpec) -> None:
@@ -110,7 +94,6 @@ class Pipeline:
 
         now = ir["ingest_ts"]
 
-        # 이상감지는 샘플링보다 먼저 — 샘플링이 먼저면 이상값이 게이트에서 죽는다(§7.4)
         flt = spec.filter or {}
         is_anomaly_filter = flt.get("type") == "anomaly"
         anomalous, a_score = False, 0.0
@@ -119,20 +102,8 @@ class Pipeline:
             anomalous, a_score = self.anomaly.evaluate(
                 _state_key(spec.robot_id, spec.interface), flt, ir["payload"]
             )
-            if anomalous and a_mode == "suppress":
-                self.anomaly.note_suppressed(_state_key(spec.robot_id, spec.interface))
-                return []
-
         escalated = anomalous and a_mode == "escalate"
-        if spec.representation == "sampled" and not escalated:
-            interval = spec.sample.interval_sec if spec.sample else 0.0
-            if not self.sampler.allow(key, interval, now):
-                return []
-
         normalized = normalize_ir(ir)
-
-        if spec.filter and not is_anomaly_filter and not self._apply_filter(spec, normalized, now):
-            return []
 
         # TR-0079 §9.2.3.2: con contains only the ROS message.
         content = normalized["fields"]
@@ -168,7 +139,7 @@ class Pipeline:
         ops: list[Op] = []
         for view in VIEWS_BY_REPRESENTATION[spec.representation]:
             path = self.path_map[(spec.robot_id, spec.interface, view)]
-            queue_class = QUEUE_OBSERVE_LATEST if view == "latest" else QUEUE_OBSERVE_BULK
+            queue_class = QUEUE_OBSERVE_BULK
             if escalated:
                 queue_class = QUEUE_TERMINAL  # 관측 백로그 추월 + 드롭 금지(§7.4)
             ops.append(
@@ -190,19 +161,3 @@ class Pipeline:
                 )
             )
         return ops
-
-    def _apply_filter(self, spec: TopicSpec, normalized: dict[str, Any], now: float) -> bool:
-        flt = spec.filter or {}
-        skey = _state_key(spec.robot_id, spec.interface)
-        ftype = flt.get("type")
-        if ftype == "delta":
-            max_interval_ms = flt.get("max_interval_ms")
-            return self.delta.allow(
-                skey,
-                normalized["fields"],
-                flt.get("fields"),
-                flt["min_change"],
-                max_interval_ms / 1000.0 if max_interval_ms else None,
-                now,
-            )
-        return True

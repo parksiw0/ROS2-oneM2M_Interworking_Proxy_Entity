@@ -9,23 +9,25 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Callable, Hashable
+from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
-from ipe.core.common import TokenBucket
 from ipe.core.models import TopicSpec
 from ipe.core.pipeline import Op, Pipeline
 from ipe.core.vocab import CLASS_OBSERVE_BULK, CLASS_TERMINAL
 from ipe.onem2m.client import (
+    DeliveryExpired,
     OneM2MResponse,
     OversizeError,
     TransportError,
     backoff_delays,
     classify,
+    delivery_deadline,
 )
 from ipe.onem2m.resource_ops import ResourceOps
-from ipe.runtime.queues import OutboundQueue
+from ipe.runtime.queues import OutboundQueue, _derive_order_key
+from ipe.runtime.scheduling import SpoolSchedule
 from ipe.runtime.state import StatePersistence
 
 if TYPE_CHECKING:
@@ -37,6 +39,27 @@ log = logging.getLogger(__name__)
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 
 _UPDATE_KINDS = frozenset({"update_fcnt", "update_cnt"})
+
+
+class _WorkSignal:
+    """Generation-based wakeups: a notification between checking and waiting is retained."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._version = 0
+
+    def version(self) -> int:
+        with self._condition:
+            return self._version
+
+    def notify(self) -> None:
+        with self._condition:
+            self._version += 1
+            self._condition.notify_all()
+
+    def wait(self, version: int, timeout: float | None) -> None:
+        with self._condition:
+            self._condition.wait_for(lambda: self._version != version, timeout)
 
 
 def send_operation(op: Op, ops: Any) -> OneM2MResponse | BaseException | None:
@@ -56,9 +79,14 @@ def send_operation(op: Op, ops: Any) -> OneM2MResponse | BaseException | None:
         return exc
 
 
+_OP_FIELDS = tuple(field.name for field in fields(Op))
+
+
 def encode_operation(op: Op) -> str:
     """Persist the operation and its interface identity for serialized replay."""
-    return json.dumps(asdict(op), ensure_ascii=False)
+    # JSON encoding is synchronous. The payload already contains only JSON
+    # values, so copying its arrays and nested messages first is unnecessary.
+    return json.dumps({name: getattr(op, name) for name in _OP_FIELDS}, ensure_ascii=False)
 
 
 def decode_operation(payload: str, queue_class: str, legacy_key: str | None) -> Op:
@@ -90,9 +118,9 @@ def decode_operation(payload: str, queue_class: str, legacy_key: str | None) -> 
         rn=data.get("rn"),
         et=data.get("et"),
         expires_at=expires_at,
-        anomaly=data.get("anomaly"),
         oversized=data.get("oversized", False),
         anomalous=data.get("anomalous", False),
+        anomaly=data.get("anomaly"),
         reliable=data.get("reliable", False),
     )
 
@@ -109,22 +137,36 @@ class OutboundProcessor:
     ) -> None:
         self.registry = registry
         self.state = state
-        self.queue = OutboundQueue(maxsize=registry.rc.recovery.get("outbound_max", 5000))
+        self._work = _WorkSignal()
+        self._spool_lock = threading.RLock()
+        self._spool_schedule = SpoolSchedule()
+        self._inflight_rows: set[int] = set()
+        self.queue = OutboundQueue(
+            maxsize=registry.rc.recovery.get("outbound_max", 5000),
+            notify=self._work.notify,
+            released=self._release_interface,
+        )
         self._ops_pool = ops_pool
         self._request_recovery = request_recovery
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
-        self._spool_pending = threading.Event()
-        if state.spool_counts():
-            self._spool_pending.set()
+        # Reconstruct only the scheduling index. The DB remains authoritative
+        # for payloads and crash recovery; no second in-memory payload queue.
+        cursor = 0
+        while rows := state.spool_list(limit=256, after_id=cursor):
+            for row in rows:
+                try:
+                    op = decode_operation(row["payload"], row["class"], row["key"])
+                    key = _derive_order_key(op)
+                except (ValueError, TypeError):
+                    key = ("invalid-spool-row", row["id"])
+                self._spool_schedule.add(key, row["id"])
+            cursor = rows[-1]["id"]
         self._transport_state_lock = threading.Lock()
         self._cse_transport_down = False
         self.pipeline: Pipeline | None = None
         self._muted_pipeline: set[tuple[str, str]] = set()
         self._anomaly_last: dict[tuple[str, str], float] = {}
-        rate = float(registry.rc.policy.get("max_total_write_hz", 0) or 0)
-        self._budget = TokenBucket(rate) if rate > 0 else None
-        self._budget_dropped = 0
 
     def configure_pipeline(self) -> None:
         rc = self.registry.rc
@@ -165,11 +207,15 @@ class OutboundProcessor:
 
     def flush(self, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + timeout
-        while not self.queue.idle() and time.monotonic() < deadline:
-            time.sleep(0.1)
+        while time.monotonic() < deadline:
+            version = self._work.version()
+            if self.diagnostics()["delivery_idle"]:
+                return
+            self._work.wait(version, max(0.0, deadline - time.monotonic()))
 
     def request_stop(self) -> None:
         self._stop.set()
+        self._work.notify()
 
     def join(self) -> None:
         for thread in self._threads:
@@ -191,13 +237,17 @@ class OutboundProcessor:
 
     def diagnostics(self) -> dict[str, Any]:
         anomaly = self.pipeline.anomaly if self.pipeline is not None else None
+        with self._spool_lock:
+            spool = self.state.spool_counts()
+            snapshot = self.queue.snapshot()
+        idle = not (spool or snapshot["outbound_inflight"] or any(snapshot["outbound"].values()))
         return {
-            "outbound": self.queue.depths(),
+            **snapshot,
+            "delivery_idle": idle,
             "dropped": self.queue.dropped_counters(),
-            "spool": self.state.spool_counts(),
+            "spool": spool,
             "muted": [f"{r}:{i}" for r, i in self._muted_pipeline],
             "anomaly_suppressed": dict(anomaly.suppressed if anomaly is not None else {}),
-            "budget_dropped": self._budget_dropped,
         }
 
     def on_topic_ir(self, ir: Any) -> None:
@@ -231,13 +281,6 @@ class OutboundProcessor:
                 )
             if getattr(op, "anomalous", False):
                 self._anomaly_event(op)
-            if (
-                op.queue_class == CLASS_OBSERVE_BULK
-                and self._budget is not None
-                and not self._budget.allow()
-            ):
-                self._budget_dropped += 1
-                continue
             if op.reliable:
                 # Do not coalesce selected RELIABLE samples, even in the latest view.
                 op.queue_class = CLASS_OBSERVE_BULK
@@ -267,15 +310,26 @@ class OutboundProcessor:
     def _spool_op(self, op: Op) -> None:
         if op.kind == "create_cin" and op.rn is None:
             op.rn = "event_" + uuid.uuid4().hex
-        dropped = self.state.spool_put(
-            op.queue_class,
-            f"{op.robot_id}:{op.interface}:{op.view}",
-            encode_operation(op),
-            time.time(),
-        )
-        if dropped:
-            log.error("deliveryCapacityExceeded: evicted %d pending operation(s)", dropped)
-        self._spool_pending.set()
+        payload = encode_operation(op)
+        with self._spool_lock:
+            result = self.state.spool_enqueue(
+                op.queue_class,
+                f"{op.robot_id}:{op.interface}:{op.view}",
+                payload,
+                time.time(),
+                protected_ids=self._inflight_rows,
+            )
+            for row_id in result.removed_ids:
+                self._spool_schedule.remove(row_id)
+            if result.row_id not in result.removed_ids:
+                self._spool_schedule.add(_derive_order_key(op), result.row_id)
+        if result.evicted:
+            log.error("deliveryCapacityExceeded: evicted %d pending operation(s)", result.evicted)
+        self._work.notify()
+
+    def _release_interface(self, key: Hashable) -> None:
+        with self._spool_lock:
+            self._spool_schedule.release_interface(key)
 
     def _mark_cse_unavailable(self) -> None:
         with self._transport_state_lock:
@@ -294,24 +348,34 @@ class OutboundProcessor:
         retries = int(rec.get("retry_count", 3))
         base_ms = int(rec.get("retry_delay_ms", 500))
         ops = self._ops_pool[worker_index]
-        next_spool_attempt = 0.0
+        prefer_spool = False
         while not self._stop.is_set():
+            version = self._work.version()
             try:
-                now = time.monotonic()
-                if worker_index == 0 and self._spool_pending.is_set() and now >= next_spool_attempt:
-                    self._spool_pending.clear()
-                    self._drain_spool(ops)
-                    next_spool_attempt = time.monotonic() + max(0.5, base_ms / 1000.0)
-                try:
-                    op = self.queue.claim(timeout=0.5)
-                except queue.Empty:
+                if prefer_spool and self._drain_spool(ops):
+                    prefer_spool = False
                     continue
                 try:
-                    self._send_with_retry(op, retries, base_ms, ops)
-                finally:
-                    self.queue.release(op)
+                    op = self.queue.claim(timeout=0)
+                except queue.Empty:
+                    pass
+                else:
+                    try:
+                        self._send_with_retry(op, retries, base_ms, ops)
+                    finally:
+                        self.queue.release(op)
+                    prefer_spool = True
+                    continue
+                if self._drain_spool(ops):
+                    prefer_spool = False
+                    continue
+                with self._spool_lock:
+                    timeout = self._spool_schedule.retry_timeout(time.monotonic())
+                if not self._stop.is_set():
+                    self._work.wait(version, timeout)
             except Exception:
                 log.exception("outbound worker iteration failed (isolated)")
+                self._stop.wait(0.5)
 
     def _send_with_retry(self, op: Op, retries: int, base_ms: int, ops: Any) -> None:
         attempts = retries if op.reliable or op.queue_class == CLASS_TERMINAL else 0
@@ -327,7 +391,13 @@ class OutboundProcessor:
                 return False
             if op.expires_at is not None and time.time() >= op.expires_at:
                 return True
-            failure = send_operation(op, ops)
+            token = delivery_deadline.set(op.expires_at)
+            try:
+                failure = send_operation(op, ops)
+            except DeliveryExpired:
+                return True
+            finally:
+                delivery_deadline.reset(token)
             if failure is None:
                 self._mark_cse_available()
                 return True
@@ -364,29 +434,50 @@ class OutboundProcessor:
                 },
             )
 
-    def _drain_spool(self, ops: Any) -> None:
+    def _drain_spool(self, ops: Any) -> bool:
+        """Try one ready interface, preserving its FIFO while others can progress."""
+        with self._spool_lock:
+            while claim := self._spool_schedule.claim(time.monotonic()):
+                key, row_id = claim
+                if self.queue.try_claim_key(key):
+                    self._inflight_rows.add(row_id)
+                    break
+                self._spool_schedule.block(key)
+            else:
+                return False
+        consumed = False
         try:
-            for row in self.state.spool_list(limit=128):
-                if self._stop.is_set():
-                    return
+            row = self.state.spool_get(row_id)
+            if row is None:
+                consumed = True  # Evicted while another worker was completing a claim.
+            else:
                 try:
                     op = decode_operation(row["payload"], row["class"], row["key"])
                 except (ValueError, TypeError) as exc:
                     log.error("invalid spool row %s dropped: %s", row["id"], exc)
-                    self.state.spool_delete([row["id"]])
-                    continue
-                if not self.queue.try_claim(op):
-                    return
-                try:
-                    if not self._deliver(op, 0, 0, ops):
-                        return
-                    self.state.spool_delete([row["id"]])
-                finally:
-                    self.queue.release(op)
+                    consumed = True
+                else:
+                    consumed = self._deliver(op, 0, 0, ops)
         finally:
-            # Preserve the wakeup even if decoding, storage or a client fails.
-            if self.state.spool_list(limit=1):
-                self._spool_pending.set()
+            delay = max(0.01, self.registry.rc.recovery.get("retry_delay_ms", 500) / 1000.0)
+            try:
+                with self._spool_lock:
+                    try:
+                        if consumed:
+                            self.state.spool_delete([row_id])
+                    except Exception:
+                        consumed = False
+                        raise
+                    finally:
+                        self._inflight_rows.discard(row_id)
+                        self._spool_schedule.finish(
+                            key,
+                            row_id,
+                            retry_at=None if consumed else time.monotonic() + delay,
+                        )
+            finally:
+                self.queue.release_key(key)
+        return True
 
     def emit_event(self, category: str, severity: str, payload: dict[str, Any]) -> None:
         min_sev = self.registry.rc.logging.get("status_severity_min", "info")
@@ -415,5 +506,6 @@ class OutboundProcessor:
     def put_terminal(self, op: Op) -> None:
         if op.kind == "create_cin" and op.rn is None:
             op.rn = "event_" + uuid.uuid4().hex
-        if not self.queue.put(op, CLASS_TERMINAL):
+        # Ordered streams must share the same FIFO on first send and replay.
+        if op.reliable or not self.queue.put(op, CLASS_TERMINAL):
             self._spool_op(op)

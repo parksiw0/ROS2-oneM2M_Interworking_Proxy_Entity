@@ -346,11 +346,16 @@ class IPEApp:
                 self.inbound.on_notify,
                 self.registry.routes.resolve_sur,
             )
+        http = rc.raw.get("notification_server", {})
         return NotificationServer(
             rc.notification_host,
             rc.notification_port,
             on_notify=self.inbound.on_notify,
             diag_fn=self.diagnostics,
+            workers=http.get("workers", 8),
+            pending_requests=http.get("pending_requests", 32),
+            max_body_bytes=http.get("max_body_bytes", 8388608),
+            request_timeout_sec=http.get("request_timeout_sec", 10.0),
         )
 
     def _stop_clients(self) -> None:

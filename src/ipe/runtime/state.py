@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -49,6 +50,13 @@ _ACTIVE_TX_WHERE = " OR ".join(
 
 _TX_COLUMNS = "corr_id, kind, state, seq, timeout_ms, started, updated"
 _PROCESSED_COLUMNS = "robot_id, interface, corr_id, event_id, state, ts"
+
+
+@dataclass(frozen=True)
+class SpoolWrite:
+    row_id: int
+    removed_ids: tuple[int, ...]
+    evicted: int
 
 
 def _tx_row(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -118,7 +126,7 @@ class StatePersistence:
         elif self._memory:
             self._shared = self._new_conn()
         try:
-            with self._conn() as conn:
+            with self._tx() as conn:
                 self._create_schema(conn)
         except BaseException:
             self.close()
@@ -148,9 +156,7 @@ class StatePersistence:
             from psycopg import sql
             from psycopg_pool import ConnectionPool
         except ImportError as exc:
-            raise RuntimeError(
-                "PostgreSQL state storage requires psycopg[binary,pool]"
-            ) from exc
+            raise RuntimeError("PostgreSQL state storage requires psycopg[binary,pool]") from exc
         self._integrity_errors = (psycopg.IntegrityError,)
         conninfo = dsn or "postgresql://ipeuser@127.0.0.1:5432/ipedb"
         with psycopg.connect(conninfo, autocommit=True) as conn:
@@ -163,7 +169,13 @@ class StatePersistence:
             conninfo=conninfo,
             min_size=pool_min_size,
             max_size=pool_max_size,
-            kwargs={"autocommit": True, "application_name": "onem2m_dds_ipe"},
+            # JSON, class names and keys are UTF-8 text even when a local
+            # PostgreSQL cluster was initialized with SQL_ASCII (--no-locale).
+            kwargs={
+                "autocommit": True,
+                "application_name": "onem2m_dds_ipe",
+                "client_encoding": "UTF8",
+            },
             configure=configure,
             open=True,
         )
@@ -254,15 +266,24 @@ class StatePersistence:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_spool_class ON spool(class)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_spool_key ON spool(class, key)")
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS spool_stats ("
+            " class TEXT PRIMARY KEY, entries BIGINT NOT NULL, nbytes BIGINT NOT NULL)"
+        )
+        # Reconcile legacy databases once at startup, under the same write lock
+        # as all spool mutations. No per-message aggregate over spool is needed.
+        conn.execute("DELETE FROM spool_stats")
+        conn.execute(
+            "INSERT INTO spool_stats(class, entries, nbytes)"
+            " SELECT class, COUNT(*), SUM(nbytes) FROM spool GROUP BY class"
+        )
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_transactions_active"
             f" ON transactions(kind, started) WHERE {_ACTIVE_TX_WHERE}"
         )
 
     # -- admission 상태 머신 ---------------------------------------------------
 
-    def admit(
-        self, robot_id: str, interface: str, corr_id: str, event_id: str, ts: float
-    ) -> str:
+    def admit(self, robot_id: str, interface: str, corr_id: str, event_id: str, ts: float) -> str:
         """인바운드 알림 이벤트 1건을 admission 처리한다.
 
         반환: 'queued'(신규), 'reaccepted'(이전 overflow 재수용),
@@ -348,8 +369,7 @@ class StatePersistence:
             queued = [
                 _processed_row(r)
                 for r in conn.execute(
-                    f"SELECT {_PROCESSED_COLUMNS} FROM processed WHERE state='queued'"
-                    " ORDER BY ts"
+                    f"SELECT {_PROCESSED_COLUMNS} FROM processed WHERE state='queued' ORDER BY ts"
                 ).fetchall()
             ]
             dispatched = [
@@ -359,9 +379,7 @@ class StatePersistence:
                     " ORDER BY ts"
                 ).fetchall()
             ]
-            conn.execute(
-                "UPDATE processed SET state='overflow', ts=? WHERE state='queued'", (ts,)
-            )
+            conn.execute("UPDATE processed SET state='overflow', ts=? WHERE state='queued'", (ts,))
             conn.execute(
                 "UPDATE processed SET state='unknown', ts=? WHERE state='dispatched'", (ts,)
             )
@@ -499,54 +517,122 @@ class StatePersistence:
         OBSERVE_LATEST는 key당 최신 1건만 유지(병합, drop으로 안 셈).
         드롭된(가장 오래된) 행 수를 반환한다.
         """
+        return self.spool_enqueue(class_, key, payload_json, ts).evicted
+
+    def spool_enqueue(
+        self,
+        class_: str,
+        key: str | None,
+        payload_json: str,
+        ts: float,
+        *,
+        protected_ids: Iterable[int] = (),
+    ) -> SpoolWrite:
+        """Commit an operation and return IDs for the in-process scheduling index."""
         if class_ not in OUTBOUND_CLASSES:
             raise ValueError(f"unknown outbound class: {class_!r}")
         nbytes = len(payload_json.encode("utf-8"))
         with self._tx() as conn:
+            removed = []
             if class_ == CLASS_OBSERVE_LATEST and key is not None:
-                conn.execute("DELETE FROM spool WHERE class=? AND key=?", (class_, key))
-            conn.execute(
-                "INSERT INTO spool(class, key, payload, nbytes, ts) VALUES(?,?,?,?,?)",
+                removed = self._delete_spool(conn, "class=? AND key=?", (class_, key))
+            row_id = conn.execute(
+                "INSERT INTO spool(class, key, payload, nbytes, ts) VALUES(?,?,?,?,?) RETURNING id",
                 (class_, key, payload_json, nbytes, ts),
-            )
-            dropped = self._trim_spool(conn)
-        return dropped
+            ).fetchone()[0]
+            self._adjust_spool_stats(conn, class_, 1, nbytes)
+            evicted = self._trim_spool(conn, tuple(protected_ids))
+        return SpoolWrite(row_id, tuple([*removed, *evicted]), len(evicted))
 
-    def _trim_spool(self, conn: Any) -> int:
-        """Aggregate once, scan evictions in bounded batches, then delete a prefix."""
+    @staticmethod
+    def _adjust_spool_stats(conn: Any, class_: str, entries: int, nbytes: int) -> None:
+        conn.execute(
+            "INSERT INTO spool_stats(class, entries, nbytes) VALUES(?,?,?)"
+            " ON CONFLICT(class) DO UPDATE SET"
+            " entries=spool_stats.entries+excluded.entries,"
+            " nbytes=spool_stats.nbytes+excluded.nbytes",
+            (class_, entries, nbytes),
+        )
+
+    def _delete_spool(self, conn: Any, predicate: str, params: Iterable[Any]) -> list[int]:
+        rows = conn.execute(
+            f"SELECT id, class, nbytes FROM spool WHERE {predicate}", params
+        ).fetchall()
+        if not rows:
+            return []
+        conn.execute(f"DELETE FROM spool WHERE {predicate}", params)
+        totals: dict[str, tuple[int, int]] = {}
+        for _, class_, nbytes in rows:
+            count, size = totals.get(class_, (0, 0))
+            totals[class_] = count + 1, size + nbytes
+        for class_, (count, size) in totals.items():
+            self._adjust_spool_stats(conn, class_, -count, -size)
+        return [row[0] for row in rows]
+
+    def _trim_spool(self, conn: Any, protected_ids: tuple[int, ...] = ()) -> list[int]:
+        """Read fixed-size counters; scan only records that need eviction."""
         count, total = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(nbytes), 0) FROM spool"
+            "SELECT COALESCE(SUM(entries), 0), COALESCE(SUM(nbytes), 0) FROM spool_stats"
         ).fetchone()
+        if protected_ids:
+            # Bounded by the request-worker count. Unacknowledged requests must
+            # remain replayable even when new input exceeds the queue capacity.
+            excluded = ",".join("?" for _ in protected_ids)
+            evicted = []
+            while count > 1 and (count > self.max_spool_entries or total > self.max_spool_bytes):
+                rows = conn.execute(
+                    f"SELECT id, nbytes FROM spool WHERE id NOT IN ({excluded})"
+                    " ORDER BY id LIMIT 256",
+                    protected_ids,
+                ).fetchall()
+                selected = []
+                for row_id, nbytes in rows:
+                    if count <= 1 or (
+                        count <= self.max_spool_entries and total <= self.max_spool_bytes
+                    ):
+                        break
+                    selected.append(row_id)
+                    count -= 1
+                    total -= nbytes
+                if not selected:
+                    break
+                placeholders = ",".join("?" for _ in selected)
+                evicted.extend(self._delete_spool(conn, f"id IN ({placeholders})", selected))
+            return evicted
         dropped, last_id = 0, 0
         while count > 1 and (count > self.max_spool_entries or total > self.max_spool_bytes):
             rows = conn.execute(
                 "SELECT id, nbytes FROM spool WHERE id > ? ORDER BY id LIMIT 256", (last_id,)
             ).fetchall()
             for row_id, nbytes in rows:
-                if count <= 1 or (count <= self.max_spool_entries and total <= self.max_spool_bytes):
+                if count <= 1 or (
+                    count <= self.max_spool_entries and total <= self.max_spool_bytes
+                ):
                     break  # Preserve the newest row even when it alone exceeds the byte limit.
                 last_id = row_id
                 count -= 1
                 total -= nbytes
                 dropped += 1
         if dropped:
-            conn.execute("DELETE FROM spool WHERE id <= ?", (last_id,))
-        return dropped
+            return self._delete_spool(conn, "id <= ?", (last_id,))
+        return []
 
-    def spool_list(self, limit: int = 100, class_: str | None = None) -> list[dict[str, Any]]:
+    def spool_list(
+        self, limit: int = 100, class_: str | None = None, *, after_id: int = 0
+    ) -> list[dict[str, Any]]:
         """오래된 순서의 스풀 행 (재전송이 삽입 순서를 보존하도록)."""
         with self._conn() as conn:
             if class_ is None:
                 cur = conn.execute(
                     "SELECT id, class, key, payload, nbytes, ts FROM spool"
-                    " ORDER BY id LIMIT ?",
-                    (limit,),
+                    " WHERE id > ? ORDER BY id LIMIT ?",
+                    (after_id, limit),
                 )
             else:
                 cur = conn.execute(
                     "SELECT id, class, key, payload, nbytes, ts FROM spool"
-                    " WHERE class=? ORDER BY id LIMIT ?",
-                    (class_, limit),
+                    " WHERE class=? AND id > ? ORDER BY id LIMIT ?",
+                    (class_, after_id, limit),
                 )
             rows = cur.fetchall()
         return [
@@ -554,18 +640,26 @@ class StatePersistence:
             for r in rows
         ]
 
+    def spool_get(self, row_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, class, key, payload FROM spool WHERE id=?", (row_id,)
+            ).fetchone()
+        return dict(zip(("id", "class", "key", "payload"), row, strict=True)) if row else None
+
     def spool_delete(self, ids: Iterable[int]) -> int:
         ids = list(ids)
         if not ids:
             return 0
         placeholders = ",".join("?" * len(ids))
         with self._tx() as conn:
-            cur = conn.execute(f"DELETE FROM spool WHERE id IN ({placeholders})", ids)
-            return int(cur.rowcount)
+            return len(self._delete_spool(conn, f"id IN ({placeholders})", ids))
 
     def spool_counts(self) -> dict[str, int]:
         with self._conn() as conn:
-            rows = conn.execute("SELECT class, COUNT(*) FROM spool GROUP BY class").fetchall()
+            rows = conn.execute(
+                "SELECT class, entries FROM spool_stats WHERE entries > 0"
+            ).fetchall()
         return {r[0]: r[1] for r in rows}
 
     # -- 보존 기간 정리 -----------------------------------------------------------

@@ -27,6 +27,7 @@ from ipe.onem2m.client import (
     OneM2MResponse,
     OversizeError,
     TransportError,
+    check_delivery_deadline,
     http_status_from_rsc,
     idify,
 )
@@ -245,6 +246,8 @@ class OneM2MMQTTClient:
         with self._lock:
             self._pending[rqi] = w          # 발행 전 등록(이른 응답 경쟁 방지)
         try:
+            if op == OP_CREATE:
+                check_delivery_deadline()
             info = self._paho.publish(self._req_topic(), payload, qos=self.qos, retain=False)
             rc = getattr(info, "rc", 0)
             if rc != 0:

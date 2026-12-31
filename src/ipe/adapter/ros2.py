@@ -844,7 +844,9 @@ class GenericROS2Adapter:
                 self._report_unsupported_event_axis("publisher", dropped)
         return self.node.create_publisher(msg_class, spec.interface, profile)
 
-    def publish_command(self, spec: TopicSpec, canonical: dict[str, Any]) -> bool:
+    def publish_command(
+        self, spec: TopicSpec, canonical: dict[str, Any], *, before_publish: Callable[[], None] | None = None
+    ) -> bool:
         key = (spec.robot_id, spec.interface)
         st = self.commands.get(key)
         if st is None:
@@ -854,6 +856,8 @@ class GenericROS2Adapter:
         from rosidl_runtime_py.set_message import set_message_fields
 
         set_message_fields(msg, fields)
+        if before_publish is not None:
+            before_publish()
         st.publisher.publish(msg)
         if st.applied_qos.liveliness == "MANUAL_BY_TOPIC":
             st.publisher.assert_liveliness()

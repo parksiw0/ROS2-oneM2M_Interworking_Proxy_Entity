@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -93,8 +94,25 @@ class Endpoint:
         spec = self.spec
         view = "d2_" + channel
         path = self.registry.path_map[spec.robot_id, spec.interface, view]
+        deadline_key = {
+            "req": "timeout_ms",
+            "greq": "goal_timeout_ms",
+            "creq": "cancel_timeout_ms",
+        }.get(channel)
+        # Never start sending a queued request after the ROS caller timed out.
+        expiry = time.time() + spec.timeouts[deadline_key] / 1000 if deadline_key else None
         self.outbound.put_terminal(
-            Op("create_cin", path, body, spec.robot_id, spec.interface, view, CLASS_TERMINAL)
+            Op(
+                "create_cin",
+                path,
+                body,
+                spec.robot_id,
+                spec.interface,
+                view,
+                CLASS_TERMINAL,
+                reliable=True,
+                expires_at=expiry,
+            )
         )
 
     def register(self, channel: str, uid: str) -> None:

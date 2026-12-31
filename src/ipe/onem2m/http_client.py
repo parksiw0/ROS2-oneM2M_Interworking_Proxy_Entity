@@ -30,10 +30,18 @@ from ipe.onem2m.client import (  # noqa: F401  (re-export)
     OversizeError,
     TransportError,
     backoff_delays,
+    check_delivery_deadline,
     classify,
 )
 
 log = logging.getLogger(__name__)
+
+
+class _DeadlineSession(requests.Session):
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        if request.method == "POST":
+            check_delivery_deadline()
+        return super().send(request, **kwargs)
 
 
 def _parse_rsc(headers: Mapping[str, str]) -> int | None:
@@ -70,7 +78,7 @@ class OneM2MHTTPClient:
         self.rvi = rvi
         self.timeout = timeout
         self.max_payload = max_payload
-        self.session = requests.Session()
+        self.session = _DeadlineSession()
 
     # 연결 생명주기 훅 — HTTP는 세션이 지연 연결이라 no-op (OneM2MClient 계약 충족).
     def start(self) -> None:

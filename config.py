@@ -34,7 +34,7 @@ CONFIG = {
         "rvi": "3",
         "http_timeout_sec": 5.0,
         "http_max_payload": 65536,  # 인코딩된 요청 본문 바이트
-        "timezone": "local",  # 예: Asia/Seoul
+        "timezone": "UTC",  # 예: Asia/Seoul
         "mqtt": {
             "host": "127.0.0.1",
             "port": 1883,
@@ -55,7 +55,14 @@ CONFIG = {
             "tls_insecure": False,
         },
     },
-    "notification_server": {"host": "0.0.0.0", "port": 5050},
+    "notification_server": {
+        "host": "0.0.0.0",
+        "port": 5050,
+        "workers": 8,
+        "pending_requests": 32,
+        "max_body_bytes": 8388608,
+        "request_timeout_sec": 10.0,
+    },
     # ROS namespace가 없는 graph에 사용할 로봇 이름입니다.
     "robots": [{"id": "robot", "namespace": ""}],
     "robots_strict": False,
@@ -111,7 +118,6 @@ CONFIG = {
         "qos_event_coalesce_sec": 5.0,
         "goal_retention_sec": 3600,  # 종료된 Goal을 이후 stat 스냅샷에 유지하는 기간
         "command_ack_timeout_ms": 5000,  # DDS 수신 확인 대기; 로봇 실행 완료와 별개
-        "max_total_write_hz": 0,  # 0: 전역 쓰기 속도 제한 없음
         "suitability": {"large_payload_bytes": 49152},
     },
     "logging": {

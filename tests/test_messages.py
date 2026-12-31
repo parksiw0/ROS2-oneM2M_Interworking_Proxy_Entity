@@ -37,6 +37,29 @@ class MessageTests(unittest.TestCase):
             value["data"] = data
             self.assertEqual(list(from_canonical(value, UInt8MultiArray)["data"]), [1, 2])
 
+    def test_latest_configuration_does_not_coalesce_cins(self):
+        from ipe.runtime.queues import OutboundQueue
+
+        spec = TopicSpec(
+            "r", "/t", "std_msgs/msg/Int32", "observe", "latest", QoSSpec(reliability="BEST_EFFORT")
+        )
+        pipe = Pipeline([spec], {("r", "/t", "latest"): "/t/data"})
+        queue = OutboundQueue(maxsize=4)
+        for i in range(3):
+            (op,) = pipe.process(
+                dict(
+                    robot_id="r",
+                    interface_name="/t",
+                    ingest_ts=time.time(),
+                    payload={"data": i},
+                    seq=i,
+                )
+            )
+            self.assertTrue(queue.put(op, op.queue_class))
+        self.assertEqual(
+            [queue.get_nowait().content for _ in range(3)], [{"data": i} for i in range(3)]
+        )
+
     def test_data_is_ros_object_even_for_large_messages(self):
         spec = TopicSpec(
             "r", "/t", "std_msgs/msg/String", "observe", "historical", QoSSpec(lifespan_ms=5000)

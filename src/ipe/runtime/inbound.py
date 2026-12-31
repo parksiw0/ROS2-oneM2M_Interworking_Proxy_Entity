@@ -103,6 +103,8 @@ class InboundProcessor:
             self.outbound.emit_event(
                 "serviceStatus", "warning", {"event": "timeout", "requestID": corr}
             )
+        for endpoint in self.servers.endpoints.values():
+            endpoint.states.prune()
         for states in self._goals.values():
             states.prune()
         for goal, deadline in list(self._goal_deadlines.items()):
@@ -185,12 +187,13 @@ class InboundProcessor:
         con: dict[str, Any] | None,
         ct: str | None,
         et: str | None = None,
+        cr: str | None = None,
     ) -> str:
         notif = Notification(
             vrq=False,
             sur=None,
             net=3,
-            cr=None,
+            cr=cr,
             cin_ri=cin_ri,
             cin_ct=ct,
             cin_et=et,
@@ -198,10 +201,20 @@ class InboundProcessor:
             raw={},
         )
         with self._admission_lock:
-            return self._admit(path_key, notif)
+            verdict = self._admit(path_key, notif)
+            # Skip a foreign creator or our own timeout CIN. Only a temporary
+            # routing gap should stop the sweep before subsequent AE replies.
+            if verdict == "denied" and self.registry.routes.get(path_key) is not None:
+                return "ignored"
+            return verdict
 
     def _admit(self, path_key: str, notif: Notification) -> str:
-        if notif.net != 3 or not notif.cin_ri or not isinstance(notif.con, dict):
+        if (
+            notif.net != 3
+            or not isinstance(notif.cin_ri, str)
+            or not notif.cin_ri
+            or not isinstance(notif.con, dict)
+        ):
             log.error("invalid CIN notification on %s", path_key)
             return "invalid"
         ev = self.registry.routes.route(path_key, notif)
@@ -229,6 +242,8 @@ class InboundProcessor:
                 log.error("invalid correlation UUID on %s", path_key)
                 return "invalid"
         if ev.kind == "decision":
+            if not isinstance(ev.correlation_id, str) or not ev.correlation_id:
+                return "invalid"
             corr = ev.event_id or ev.correlation_id or ""
         elif ev.kind == "cancel":
             corr = f"cancel:{ev.event_id or ev.correlation_id or ''}"
@@ -318,8 +333,10 @@ class InboundProcessor:
             )
             self._finish(ev.robot_id, ev.interface, corr, "rejected", time.time())
 
-    def _publish_command(self, spec: TopicSpec, payload: dict[str, Any]) -> bool:
-        return bool(self.adapter.publish_command(spec, payload))
+    def _publish_command(
+        self, spec: TopicSpec, payload: dict[str, Any], before_publish: Callable[[], None]
+    ) -> bool:
+        return bool(self.adapter.publish_command(spec, payload, before_publish=before_publish))
 
     def _dispatch_command(self, ev: InboundEvent, corr: str) -> None:
         spec = self.registry.specs_by_key.get(("command", ev.robot_id, ev.interface))
@@ -571,6 +588,7 @@ class InboundProcessor:
                     view,
                     CLASS_TERMINAL,
                     rn=rn,
+                    reliable=ev.kind in ("action_goal", "cancel"),
                 )
             )
 

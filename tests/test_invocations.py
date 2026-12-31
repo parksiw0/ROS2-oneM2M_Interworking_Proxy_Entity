@@ -52,6 +52,38 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(len(examples), 4)
         self.assertTrue(all(op.rn is None for op in examples))
 
+    def test_catchup_checks_creator_without_blocking_later_ae_replies(self):
+        import json
+
+        from ipe.onem2m.resource_ops import ResourceOps
+
+        reg = self.processor.registry
+        reg.aei = "Cipe"
+        reg.routes.add("d2", "d2_res", "d2", "/lab")
+        self.processor.servers.is_responder = lambda ev, cr: cr == "Cvalid"
+        self.processor.servers.receive = Mock()
+        client = Mock()
+        client.get.return_value.body = {
+            "m2m:cnt": {
+                "m2m:cin": [
+                    {
+                        "ri": f"id{i}",
+                        "cr": cr,
+                        "ct": "20261010T010101",
+                        "con": json.dumps({"requestID": str(i)}),
+                    }
+                    for i, cr in enumerate(["Cipe", "Cother", "Cvalid"])
+                ]
+            }
+        }
+        sweeper = self.processor.catchup
+        sweeper.ops = ResourceOps(client)
+        sweeper.register("d2", "/lab/res")
+        self.assertEqual(sweeper.sweep("test"), {"d2": 1})
+        self.processor.drain()
+        self.processor.servers.receive.assert_called_once()
+        self.assertEqual(self.processor.servers.receive.call_args.args[0].event_id, "id2")
+
     def test_service(self):
         with self.assertLogs("ipe", "ERROR"):
             self.assertEqual(self.submit("service", {"requestId": "abc"}), "invalid")

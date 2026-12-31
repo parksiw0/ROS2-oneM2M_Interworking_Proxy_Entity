@@ -39,6 +39,12 @@ class MappingTests(unittest.TestCase):
         for key, override in [
             ("topic_observe", {"selected_fields": ["data"]}),
             ("topic_observe", {"filter": {"type": "window"}}),
+            ("topic_observe", {"representation": "sampled", "sample": {"rate_hz": 1.0}}),
+            ("topic_observe", {"filter": {"type": "delta", "min_change": 1.0}}),
+            (
+                "topic_observe",
+                {"filter": {"type": "anomaly", "fields": ["data"], "anomaly_mode": "suppress"}},
+            ),
             ("service", {"request_template": {}}),
             ("action", {"feedback": "sampled"}),
         ]:
