@@ -15,11 +15,9 @@ from typing import Any
 
 from ipe.core.anomaly import AnomalyGate
 from ipe.core.common import MinIntervalGate
-from ipe.core.filter import DeltaFilter, WindowAggregator
+from ipe.core.filter import DeltaFilter
 from ipe.core.models import TopicIR, TopicSpec
 from ipe.core.payload import (
-    build_fcnt_attrs,
-    build_fcnt_update,
     epoch_to_onem2m_ts,
     normalize_ir,
 )
@@ -58,7 +56,7 @@ class Op:
     content: dict[str, Any]  # con 본문 dict (봉투는 oneM2M 계층이 씌운다)
     robot_id: str
     interface: str
-    view: str  # "history" | "latest" | "fcnt" | 게시물 종류
+    view: str  # "history" | "latest" | 게시물 종류
     queue_class: str  # QUEUE_OBSERVE_LATEST | QUEUE_OBSERVE_BULK
     oversized: bool = False
     anomaly: dict[str, Any] | None = None
@@ -94,7 +92,6 @@ class Pipeline:
         self.cse_timezone = cse_timezone
         self.sampler = SamplingGate()
         self.delta = DeltaFilter()
-        self.window = WindowAggregator()
         self.anomaly = AnomalyGate()
 
     def add_spec(self, spec: TopicSpec) -> None:
@@ -132,7 +129,7 @@ class Pipeline:
             if not self.sampler.allow(key, interval, now):
                 return []
 
-        normalized = normalize_ir(ir, spec.selected_fields)
+        normalized = normalize_ir(ir)
 
         if spec.filter and not is_anomaly_filter and not self._apply_filter(spec, normalized, now):
             return []
@@ -170,30 +167,6 @@ class Pipeline:
 
         ops: list[Op] = []
         for view in VIEWS_BY_REPRESENTATION[spec.representation]:
-            # latest 의미를 FCNT가 맡는 배치(프로비저닝이 fcnt 경로를 등록한 경우)
-            if (
-                view == "latest"
-                and spec.flexcontainer
-                and (spec.robot_id, spec.interface, "fcnt") in self.path_map
-            ):
-                attrs = build_fcnt_attrs(normalized, spec.flexcontainer["field_map"])
-                if attrs:
-                    ops.append(
-                        Op(
-                            kind="update_fcnt",
-                            path=self.path_map[(spec.robot_id, spec.interface, "fcnt")],
-                            content=build_fcnt_update(spec.flexcontainer["type"], attrs),
-                            robot_id=spec.robot_id,
-                            interface=spec.interface,
-                            view="fcnt",
-                            queue_class=QUEUE_TERMINAL if escalated else QUEUE_OBSERVE_LATEST,
-                            oversized=oversized,
-                            anomalous=escalated,
-                            expires_at=expires_at,
-                            reliable=reliable,
-                        )
-                    )
-                continue
             path = self.path_map[(spec.robot_id, spec.interface, view)]
             queue_class = QUEUE_OBSERVE_LATEST if view == "latest" else QUEUE_OBSERVE_BULK
             if escalated:
@@ -219,10 +192,6 @@ class Pipeline:
         return ops
 
     def _apply_filter(self, spec: TopicSpec, normalized: dict[str, Any], now: float) -> bool:
-        """델타/윈도우 필터 적용 — normalized["fields"]를 제자리에서 바꿀 수 있다.
-
-        메시지를 보류하면 False.
-        """
         flt = spec.filter or {}
         skey = _state_key(spec.robot_id, spec.interface)
         ftype = flt.get("type")
@@ -236,18 +205,4 @@ class Pipeline:
                 max_interval_ms / 1000.0 if max_interval_ms else None,
                 now,
             )
-        if ftype == "window":
-            agg = self.window.add(
-                skey,
-                normalized["fields"],
-                flt.get("mode", "count"),
-                flt["size"],
-                flt["aggregations"],
-                flt.get("fields"),
-                now,
-            )
-            if agg is None:
-                return False
-            normalized["fields"] = agg
-            return True
         return True

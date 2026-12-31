@@ -16,6 +16,7 @@ from ipe.onem2m.notification import Notification
 
 # A cancel targets goalID but uses the CIN event_id for admission deduplication.
 CORRELATION_FIELDS: dict[str, str | None] = {
+    **dict.fromkeys(("d2_res", "d2_gres", "d2_cres", "d2_fbck", "d2_rslt")),
     "command": None,
     "service": "requestID",
     "action_goal": "goalID",

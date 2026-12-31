@@ -52,6 +52,20 @@ log = logging.getLogger("ipe.runtime.planning")
 Discovered = dict[str, Any]
 
 
+@dataclass(frozen=True)
+class Exposure:
+    interface: str
+    branch: str
+    ros_type: str
+    responder: str
+    timeouts: dict[str, int]
+    robot_id: str = "d2"
+
+    @property
+    def rel_path(self) -> str:
+        return resource_path(self.interface)
+
+
 @dataclass
 class ResolvedConfig:
     instance_id: str
@@ -60,7 +74,6 @@ class ResolvedConfig:
     notification_port: int
     robots: dict[str, RobotSpec]
     qos_profiles: dict[str, QoSSpec]
-    naming: dict[str, Any]
     discovery: dict[str, Any]
     defaults: dict[str, Any]
     policy: dict[str, Any]
@@ -72,6 +85,7 @@ class ResolvedConfig:
     topics: list[TopicSpec] = field(default_factory=list)
     services: list[ServiceSpec] = field(default_factory=list)
     actions: list[ActionSpec] = field(default_factory=list)
+    servers: list[Exposure] = field(default_factory=list)
     graph: Discovered = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -87,7 +101,6 @@ _BUILTIN_SENSOR_DATA = QoSSpec(
     reliability="BEST_EFFORT", durability="VOLATILE", history="KEEP_LAST", depth=5
 )
 _DISCOVERY_REPRESENTATION = "historical"
-_BUILTIN_FEEDBACK_SAMPLE_MS = 500
 
 # 내장 deny: 숨김 인터페이스('_'로 시작하는 세그먼트 — */_action/* 내부 포함)와
 # 노드별 파라미터 서비스 6종. 모드와 무관하게 주입되며 명시적 `name` 항목은
@@ -441,7 +454,6 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
     by_id = {r.id: r for r in robots}
     strict = bool(config.get("robots_strict", False))
     profiles = _parse_qos_profiles(config["qos_profiles"])
-    naming = config.get("naming", {"path_style": "nested", "sanitize": "_"})
     discovery = config.get("discovery", {"mode": "hybrid", "allow": ["/**"], "deny": []})
     defaults = config.get("defaults", {})
     policy = config.get("policy", {})
@@ -457,7 +469,6 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
         by_id,
         strict,
         profiles,
-        naming,
         defaults,
         default_confirm,
         mode,
@@ -470,7 +481,23 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
     services = _resolve_services(bridge.get("services", []), discovered, ctx)
     actions = _resolve_actions(bridge.get("actions", []), discovered, ctx)
 
+    servers = [
+        Exposure(
+            item["name"],
+            branch,
+            item["type"],
+            item["responder"],
+            {k: v for k, v in item.items() if k.endswith("timeout_ms")},
+        )
+        for branch, entries in config.get("d2", {}).items()
+        for item in entries
+    ]
     _check_collisions(topics, services, actions)
+    _check_collisions(
+        [],
+        [s for s in servers if s.branch == "services"],
+        [s for s in servers if s.branch == "actions"],
+    )
     if discovered is not None and mode == "auto-expose":
         # 설정 없는 실행에서는 실제 Binding Plan에 포함된 Robot만 Skeleton을
         # 만든다. Namespace에서 동적으로 식별된 경우 기본 catch-all Robot은
@@ -485,7 +512,6 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
         notification_port=config.get("notification_server", {}).get("port", 5050),
         robots=by_id,
         qos_profiles=profiles,
-        naming=naming,
         discovery=discovery,
         defaults=defaults,
         policy=policy,
@@ -498,6 +524,7 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
         services=services,
         actions=actions,
         graph=discovered or {},
+        servers=servers,
         raw=config,
     )
 
@@ -510,7 +537,6 @@ class _Ctx:
         "by_id",
         "strict",
         "profiles",
-        "naming",
         "defaults",
         "default_confirm",
         "mode",
@@ -526,7 +552,6 @@ class _Ctx:
         by_id,
         strict,
         profiles,
-        naming,
         defaults,
         default_confirm,
         mode,
@@ -539,7 +564,6 @@ class _Ctx:
         self.by_id = by_id
         self.strict = strict
         self.profiles = profiles
-        self.naming = naming
         self.defaults = defaults
         self.default_confirm = default_confirm
         self.mode = mode
@@ -678,10 +702,8 @@ def _resolve_topics(rules, discovered, ctx: _Ctx) -> list[TopicSpec]:
                 command_qos=command_qos,
                 sample=_sample(merged.get("sample")),
                 filter=merged.get("filter"),
-                selected_fields=merged.get("selected_fields"),
                 stale_after_ms=stale,
                 source_ts=_source_ts(merged.get("source_ts")),
-                flexcontainer=merged.get("flexcontainer"),
                 role=merged.get("role"),
                 group=merged.get("group"),
                 leaf=leaf,
@@ -714,9 +736,6 @@ def _resolve_services(rules, discovered, ctx: _Ctx) -> list[ServiceSpec]:
                 srv_type=mtype,
                 qos=sqos,
                 timeout_ms=timeout,
-                request_fields=merged.get("request_fields"),
-                response_fields=merged.get("response_fields"),
-                request_template=merged.get("request_template", {}),
                 leaf=leaf,
                 rel_path=rel,
                 access_enabled=enabled,
@@ -735,11 +754,6 @@ def _resolve_actions(rules, discovered, ctx: _Ctx) -> list[ActionSpec]:
         timeout = merged.get("timeout_ms", 0)
         if termination_violation(timeout, ctx.refresh):
             raise ResolveError(termination_resolve_message("action", interface))
-        feedback = merged.get("feedback", "log")
-        fsample = _sample(merged.get("feedback_sample"))
-        if feedback == "sampled" and fsample is None:
-            # sampled 피드백이 항상 게이트를 갖게 하는 디스커버리 기본 폴백
-            fsample = SampleSpec(min_interval_ms=_BUILTIN_FEEDBACK_SAMPLE_MS)
         mtype, source_rule = _type_and_source(merged, types, src)
         enabled, confirm = _access(merged, ctx.default_confirm)
         out.append(
@@ -748,12 +762,6 @@ def _resolve_actions(rules, discovered, ctx: _Ctx) -> list[ActionSpec]:
                 interface=interface,
                 action_type=mtype,
                 qos=_action_qos(merged.get("qos"), ctx.profiles, interface),
-                feedback=feedback,
-                feedback_sample=fsample,
-                goal_fields=merged.get("goal_fields"),
-                feedback_fields=merged.get("feedback_fields"),
-                result_fields=merged.get("result_fields"),
-                goal_template=merged.get("goal_template", {}),
                 timeout_ms=timeout,
                 leaf=leaf,
                 rel_path=rel,
@@ -766,9 +774,7 @@ def _resolve_actions(rules, discovered, ctx: _Ctx) -> list[ActionSpec]:
 
 
 # ---------------------------------------------------------------------------
-def _check_collisions(
-    topics: list[TopicSpec], services: list[ServiceSpec], actions: list[ActionSpec]
-) -> None:
+def _check_collisions(topics: list[TopicSpec], services: list[Any], actions: list[Any]) -> None:
     # An entity may be a namespace prefix, but never reuse one of its channels.
     for group, channels in (
         ([t for t in topics if t.direction != "command"], {"data", "meta"}),
@@ -805,16 +811,10 @@ SAMPLE_SCHEMA: dict[str, Any] = {
 }
 
 FILTER_SCHEMA: dict[str, Any] = {
-    "type": {"type": "string", "allowed": ["delta", "window", "anomaly"], "required": True},
+    "type": {"type": "string", "allowed": ["delta", "anomaly"], "required": True},
     "fields": {"type": "list", "schema": {"type": "string"}},
     "min_change": {"type": "float", "min": 0.0},
     "max_interval_ms": {"type": "integer", "min": 0},
-    "mode": {"type": "string", "allowed": ["count", "time"], "default": "count"},
-    "size": {"type": ["integer", "float"], "min": 0},
-    "aggregations": {
-        "type": "list",
-        "schema": {"type": "string", "allowed": ["mean", "min", "max", "std", "last"]},
-    },
     # anomaly 전용(§7.4)
     "detector": {"type": "string", "allowed": ["isolation_forest", "mad"]},
     "anomaly_mode": {"type": "string", "allowed": ["tag", "escalate", "suppress"]},
@@ -867,32 +867,13 @@ TOPIC_ITEM_SCHEMA: dict[str, Any] = {
     "qos": _QOS_FIELD,
     "sample": {"type": "dict", "schema": SAMPLE_SCHEMA},
     "filter": {"type": "dict", "schema": FILTER_SCHEMA},
-    "selected_fields": {"type": "list", "schema": {"type": "string"}},
     "stale_after_ms": {"type": "integer", "min": 0},  # 신선도 워치독
     "source_ts": {"type": "dict", "schema": SOURCE_TS_SCHEMA},
     "role": {"type": "string"},
     "group": {"type": "string"},
-    "alias": {"type": "string"},
-    "alias_template": {"type": "string"},
-    "path": {"type": "string"},  # {capture} 포함 가능
     "command": {"type": "dict", "schema": COMMAND_SAFETY_SCHEMA},
     "access": {"type": "dict", "schema": ACCESS_SCHEMA},
     "robot": {"type": "string"},  # 명시적 robot 오버라이드
-    # FCNT 매핑 선언 — representation latest/both에서만 (loader 교차검증)
-    "flexcontainer": {
-        "type": "dict",
-        "schema": {
-            "type": {"type": "string", "required": True, "empty": False},
-            "cnd": {"type": "string", "required": True, "empty": False},
-            "field_map": {
-                "type": "dict",
-                "required": True,
-                "minlength": 1,
-                "keysrules": {"type": "string"},
-                "valuesrules": {"type": "string"},
-            },
-        },
-    },
 }
 
 SERVICE_ITEM_SCHEMA: dict[str, Any] = {
@@ -901,11 +882,6 @@ SERVICE_ITEM_SCHEMA: dict[str, Any] = {
     "type": {"type": "string"},
     "timeout_ms": {"type": "integer", "min": 0},
     "qos": _QOS_FIELD,  # rclpy Client의 qos_profile
-    "request_fields": {"type": "list", "schema": {"type": "string"}},
-    "response_fields": {"type": "list", "schema": {"type": "string"}, "nullable": True},
-    "request_template": {"type": "dict"},
-    "alias": {"type": "string"},
-    "path": {"type": "string"},
     "access": {"type": "dict", "schema": ACCESS_SCHEMA},
     "robot": {"type": "string"},
 }
@@ -918,17 +894,10 @@ ACTION_ITEM_SCHEMA: dict[str, Any] = {
     "type": {"type": "string"},
     "feedback": {
         "type": "string",
-        "allowed": ["log", "latest", "sampled", "combined"],
+        "allowed": ["log"],
     },
-    "feedback_sample": {"type": "dict", "schema": SAMPLE_SCHEMA},
-    "goal_fields": {"type": "list", "schema": {"type": "string"}},
-    "feedback_fields": {"type": "list", "schema": {"type": "string"}},
-    "result_fields": {"type": "list", "schema": {"type": "string"}},
-    "goal_template": {"type": "dict"},
     "timeout_ms": {"type": "integer", "min": 0},
     "qos": {"type": "dict", "schema": ACTION_QOS_SCHEMA},
-    "alias": {"type": "string"},
-    "path": {"type": "string"},
     "access": {"type": "dict", "schema": ACCESS_SCHEMA},
     "robot": {"type": "string"},
 }
@@ -937,9 +906,6 @@ _NOT_IN_DEFAULTS = (
     "name",
     "match",
     "robot",
-    "path",
-    "alias",
-    "alias_template",
     "direction",
     "type",
 )

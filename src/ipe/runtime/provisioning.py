@@ -171,6 +171,11 @@ class Provisioner:
                 self._operation(res, ae, a, "actions")
             except Exception as e:
                 res.errors.append(f"action {a.interface}: {e}")
+        for server in rc.servers:
+            try:
+                self._operation(res, ae, server, server.branch, "d2")
+            except Exception as e:
+                res.errors.append(f"D2 {server.interface}: {e}")
         if res.errors:
             res.ok = False
             log.warning("provisioning completed with %d error(s)", len(res.errors))
@@ -262,14 +267,14 @@ class Provisioner:
     ) -> None:
         parent = self._ensure_chain(f"{ae}/{direction}/{branch}", spec.rel_path)
         if branch == "services":
-            typ = spec.srv_type
+            typ = spec.srv_type if direction == "d1" else spec.ros_type
             fields = dict(
                 serviceType=typ, requestType=typ + "_Request", responseType=typ + "_Response"
             )
             channels = SERVICE_CHANNELS
             inputs = {"request": "service"}
         else:
-            typ = spec.action_type
+            typ = spec.action_type if direction == "d1" else spec.ros_type
             fields = dict(
                 actionType=typ,
                 goalType=typ + "_Goal",
@@ -282,6 +287,13 @@ class Provisioner:
         self._meta(parent, {**fields, "entityStatus": "AVAILABLE"}, force=True)
         for view, name in channels.items():
             path = self.ops.ensure_cnt(parent, name)
+            if direction == "d2":
+                res.path_map[(spec.robot_id, spec.interface, "d2_" + name)] = path
+                if name in ("res", "gres", "cres", "fbck", "rslt"):
+                    self._input_sub(
+                        res, path, "d2_" + name, spec.robot_id, spec.interface, spec.rel_path
+                    )
+                continue
             res.path_map[(spec.robot_id, spec.interface, view)] = path
             if view in inputs:
                 self._input_sub(

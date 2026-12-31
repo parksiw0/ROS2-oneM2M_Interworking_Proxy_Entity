@@ -4,7 +4,7 @@ from unittest.mock import Mock
 from ipe.runtime.naming import resource_path
 from ipe.runtime.planning import ResolveError, resolve
 from ipe.runtime.provisioning import Provisioner
-from ipe.runtime.settings import load_config
+from ipe.runtime.settings import ConfigError, load_config, validate_config
 
 
 def plan():
@@ -35,6 +35,19 @@ def provision(rc):
 
 
 class MappingTests(unittest.TestCase):
+    def test_incompatible_overrides(self):
+        for key, override in [
+            ("topic_observe", {"selected_fields": ["data"]}),
+            ("topic_observe", {"filter": {"type": "window"}}),
+            ("service", {"request_template": {}}),
+            ("action", {"feedback": "sampled"}),
+        ]:
+            with self.subTest(key=key, override=override):
+                cfg = load_config()
+                cfg["defaults"][key].update(override)
+                with self.assertRaises(ConfigError):
+                    validate_config(cfg)
+
     def test_segments(self):
         self.assertEqual(
             resource_path("/1/a.b/_action/a-b/한"), "1/a.b/0-_action/a-2Db/0--ED-95-9C"

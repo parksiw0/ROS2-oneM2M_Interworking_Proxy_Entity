@@ -23,6 +23,7 @@ from ipe.onem2m.catchup import CatchUpSweeper
 from ipe.onem2m.notification import Notification
 from ipe.onem2m.resource_ops import ResourceOps
 from ipe.runtime.dispatcher import InboundEvent
+from ipe.runtime.exposure import ExposureServers
 from ipe.runtime.queues import InboundQueue
 from ipe.runtime.state import StatePersistence
 
@@ -44,6 +45,7 @@ class InboundProcessor:
         status: StatusPublisher,
         on_binding_event: Callable[[InboundEvent], None],
     ) -> None:
+        self.servers = ExposureServers(registry, outbound)
         self.registry = registry
         self.state = state
         self.outbound = outbound
@@ -212,6 +214,8 @@ class InboundProcessor:
             return "invalid"
         if notif.cr is not None and notif.cr == self.registry.aei:
             return "denied"  # 알림 루프 방지 불변식 (cr == 자기 aei)
+        if ev.kind.startswith("d2_") and notif.cr and not self.servers.is_responder(ev, notif.cr):
+            return "denied"
         if ev.kind in ("service", "action_goal", "cancel"):
             try:
                 value = ev.correlation_id
@@ -295,7 +299,10 @@ class InboundProcessor:
             return
         if not self.state.cas_dispatch(ev.robot_id, ev.interface, corr, time.time()):
             return
-        if ev.kind == "command":
+        if ev.kind.startswith("d2_"):
+            self.servers.receive(ev)
+            self._finish(ev.robot_id, ev.interface, corr, "succeeded", time.time())
+        elif ev.kind == "command":
             self._dispatch_command(ev, corr)
         elif ev.kind == "service":
             self._dispatch_service(ev, corr)
@@ -930,6 +937,7 @@ class InboundProcessor:
                 )
 
     def close(self) -> None:
+        self.servers.close()
         if self._approval_prompter is not None:
             self._approval_prompter.close()
             self._approval_prompter = None

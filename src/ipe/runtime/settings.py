@@ -74,6 +74,11 @@ def _check_semantics(cfg: dict[str, Any]) -> None:
     if len(ids) != len(set(ids)):
         raise ConfigError(f"Duplicate robot id in 'robots': {ids}")
 
+    for kind, exposures in cfg.get("d2", {}).items():
+        names = [entry["name"] for entry in exposures]
+        if len(names) != len(set(names)):
+            raise ConfigError(f"duplicate d2.{kind} name")
+
     _check_cse_protocol(cfg)
     storage = cfg["storage"]
     if storage["pool_max_size"] < storage["pool_min_size"]:
@@ -86,9 +91,6 @@ def _check_semantics(cfg: dict[str, Any]) -> None:
     except QoSConfigError as exc:
         raise ConfigError(str(exc)) from exc
     _check_termination_invariant(cfg)
-    for _, where, _, item in _bridge_items(cfg):
-        if any(k in item for k in ("path", "alias", "alias_template", "flexcontainer")):
-            raise ConfigError(f"{where}: Approach A uses the full ROS name and CNT/CIN")
 
 
 def _check_cse_protocol(cfg: dict[str, Any]) -> None:
@@ -183,10 +185,6 @@ def _check_filters_and_sampling(cfg: dict[str, Any]) -> None:
                 )
             if flt["type"] == "delta" and "min_change" not in flt:
                 raise ConfigError(f"{where} '{label}' filter 'delta' requires 'min_change'.")
-            if flt["type"] == "window":
-                missing = [k for k in ("size", "aggregations") if k not in flt]
-                if missing:
-                    raise ConfigError(f"{where} '{label}' filter 'window' requires {missing}.")
         rep = item.get("representation")
         dblock = defaults.get(
             "topic_command" if item.get("direction") == "command" else "topic_observe", {}
@@ -202,17 +200,6 @@ def _check_filters_and_sampling(cfg: dict[str, Any]) -> None:
         raise ConfigError(
             "defaults.topic_observe: representation 'sampled' requires a 'sample' block."
         )
-
-    for i, item in enumerate(bridge.get("actions", []) or []):
-        where = f"bridge.actions[{i}]"
-        if (
-            item.get("feedback") == "sampled"
-            and "feedback_sample" not in item
-            and "feedback_sample" not in (defaults.get("action") or {})
-        ):
-            raise ConfigError(
-                f"{where} '{_label(item)}' feedback 'sampled' requires 'feedback_sample'."
-            )
 
 
 def _check_termination_invariant(cfg: dict[str, Any]) -> None:
@@ -291,6 +278,17 @@ def _fmt_errors(errors: Any, prefix: str = "") -> str:
     return "; ".join(lines)
 
 
+def _server_schema(**timeouts: int) -> dict[str, Any]:
+    fields = {
+        "name": {"type": "string", "regex": r"(/[A-Za-z_][A-Za-z0-9_]*)+", "required": True},
+        "type": {"type": "string", "empty": False, "required": True},
+        "responder": {"type": "string", "empty": False, "required": True},
+    }
+    for name, value in timeouts.items():
+        fields[name] = {"type": "integer", "min": 1, "default": value}
+    return {"type": "list", "schema": {"type": "dict", "schema": fields}, "default": []}
+
+
 # Process-level settings. Domain-specific schemas are supplied by their owners.
 CONFIG_SCHEMA: dict[str, Any] = {
     "ipe": {
@@ -355,21 +353,18 @@ CONFIG_SCHEMA: dict[str, Any] = {
         },
         "default": {},
     },
-    "naming": {
-        "type": "dict",
-        "required": False,
-        "schema": {
-            "path_style": {
-                "type": "string",
-                "allowed": ["nested"],
-                "default": "nested",
-            },
-            "sanitize": {"type": "string", "default": "_"},
-        },
-        "default": {},
-    },
     "qos_profiles": QOS_PROFILES_FIELD,
     "defaults": {"type": "dict", "required": False, "schema": DEFAULTS_SCHEMA, "default": {}},
+    "d2": {
+        "type": "dict",
+        "default": {},
+        "schema": {
+            "services": _server_schema(timeout_ms=5000),
+            "actions": _server_schema(
+                goal_timeout_ms=5000, result_timeout_ms=120000, cancel_timeout_ms=5000
+            ),
+        },
+    },
     "bridge": {
         "type": "dict",
         "required": False,

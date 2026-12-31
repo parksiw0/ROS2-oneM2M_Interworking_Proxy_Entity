@@ -50,6 +50,7 @@ def application_interface_count(snapshot: dict[str, Any]) -> int:
 def await_graph_convergence(
     snapshot_fn: Callable[[], dict[str, Any]],
     *,
+    allow_empty: bool = False,
     timeout_sec: float = 10.0,
     stable_polls: int = 2,
     poll_sec: float = 0.5,
@@ -71,9 +72,10 @@ def await_graph_convergence(
         last = snapshot_fn()
         samples += 1
         fingerprint = graph_fingerprint(last)
-        if application_interface_count(last) > 0 and fingerprint == previous:
+        ready = allow_empty or application_interface_count(last) > 0
+        if ready and fingerprint == previous:
             stable += 1
-        elif application_interface_count(last) > 0:
+        elif ready:
             stable = 1
         else:
             stable = 0

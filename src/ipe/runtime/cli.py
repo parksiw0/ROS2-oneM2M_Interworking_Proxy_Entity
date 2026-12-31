@@ -47,6 +47,8 @@ def explain(rc: ResolvedConfig, log: logging.Logger) -> None:
     log.info("robots: %s", ", ".join(f"{r.id}(ns='{r.namespace}')" for r in rc.robots.values()))
     log.info("discovery: mode=%s", rc.discovery.get("mode"))
 
+    for server in rc.servers:
+        log.info("  D2 server -> d2/%s/%s | %s | responder=%s",server.branch,server.rel_path,server.ros_type,server.responder)
     if rc.topics:
         log.info("--- topics (%d) ---", len(rc.topics))
     for t in sorted(rc.topics, key=lambda x: (x.robot_id, x.interface)):
@@ -71,9 +73,9 @@ def explain(rc: ResolvedConfig, log: logging.Logger) -> None:
     if rc.actions:
         log.info("--- actions (%d) ---", len(rc.actions))
     for a in sorted(rc.actions, key=lambda x: (x.robot_id, x.interface)):
-        log.info("  [%s] %-32s -> d1/actions/%s | %s | feedback=%s | rule:%s",
+        log.info("  [%s] %-32s -> d1/actions/%s | %s | feedback=log | rule:%s",
                  a.robot_id, a.interface, a.rel_path, a.action_type or "(type@discovery)",
-                 a.feedback, a.source_rule)
+                 a.source_rule)
 
     pending = [s.interface for grp in (rc.topics, rc.services, rc.actions) for s in grp
                if s.source_rule.startswith("AMBIGUOUS_TYPE")]
@@ -133,6 +135,8 @@ def _configure_ros_environment(rc: ResolvedConfig) -> None:
     os.environ["ROS_DOMAIN_ID"] = str(domain_id)
     os.environ.pop("CYCLONEDDS_URI", None)
     os.environ.pop("RMW_IMPLEMENTATION", None)
+    if not implementation and not peer and (rc.servers or rc.topics):
+        return  # Static endpoints can start before any peer joins DDS.
     if not implementation:
         robots = list(rc.robots.values())
         try:
@@ -179,6 +183,7 @@ def _discover(log: logging.Logger, rc: ResolvedConfig, *, explain_plan: bool = F
         disc = rc.discovery
         state = await_graph_convergence(
             adapter.snapshot,
+            allow_empty=bool(rc.servers or rc.topics),
             timeout_sec=float(disc.get("graph_settle_timeout_sec", 10)),
             stable_polls=int(disc.get("graph_stable_polls", 2)),
             poll_sec=float(disc.get("graph_poll_sec", 0.5)),

@@ -78,7 +78,7 @@ def parse_notification(body: Any) -> Notification | None:
         vrq=False,
         sur=sgn.get("sur"),
         net=nev.get("net"),
-        cr=sgn.get("cr"),
+        cr=cin.get("cr") or sgn.get("cr"),
         cin_ri=cin.get("ri"),
         cin_ct=cin.get("ct"),
         cin_et=cin.get("et"),

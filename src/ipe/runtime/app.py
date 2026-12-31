@@ -136,6 +136,7 @@ class IPEApp:
             disc = rc.discovery
             discovered = await_graph_convergence(
                 self.adapter.snapshot,
+                allow_empty=bool(rc.servers or rc.topics),
                 timeout_sec=float(disc.get("graph_settle_timeout_sec", 10)),
                 stable_polls=int(disc.get("graph_stable_polls", 2)),
                 poll_sec=float(disc.get("graph_poll_sec", 0.5)),
@@ -155,7 +156,7 @@ class IPEApp:
             self.provisioner.rc = resolved
             rc = resolved
             counts = self.bindings.binding_counts()
-            if not any(counts.values()):
+            if not any(counts.values()) and not rc.servers:
                 raise GraphNotReady("ROS graph converged but has no bindable interfaces")
             self.lifecycle.set(
                 IPEState.PREPARING, IPEPhase.BINDING_PLAN_RESOLVED, detail=str(counts)
@@ -210,11 +211,12 @@ class IPEApp:
 
         # S8.5: endpoint가 모두 준비된 뒤 route와 binding generation을 활성화한다.
         self.bindings.absorb_provision(result)
+        self.inbound.servers.start(self.node)
         self.bindings.publish_deferred_type_support_status()
         self.lifecycle.set(IPEState.PREPARED, IPEPhase.BINDING_READY)
 
         self.node.create_timer(0.1, self.status.tick)
-        self.node.create_timer(1.0, self._tick_1s)
+        self.node.create_timer(0.05, self._check_timeouts)
         self.node.create_timer(float(rc.logging.get("heartbeat_sec", 30) or 30), self._heartbeat)
         refresh = float(rc.discovery.get("refresh_sec", 0) or 0)
         if refresh > 0:
@@ -359,7 +361,7 @@ class IPEApp:
             except Exception:
                 log.exception("transport cleanup failed (continuing)")
 
-    def _tick_1s(self) -> None:
+    def _check_timeouts(self) -> None:
         self.inbound.sweep_timeouts()
 
     def diagnostics(self) -> dict[str, Any]:

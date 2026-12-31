@@ -13,7 +13,6 @@ from ipe.qos.models import QoSSpec
 
 Direction = Literal["observe", "command", "both"]
 Representation = Literal["historical", "latest", "both", "sampled"]
-FeedbackMode = Literal["log", "latest", "sampled", "combined"]
 
 
 @dataclass(frozen=True)
@@ -60,10 +59,8 @@ class TopicSpec:
     command_qos: QoSSpec | None = None
     sample: SampleSpec | None = None
     filter: dict[str, Any] | None = None
-    selected_fields: list[str] | None = None
     stale_after_ms: int | None = None  # 신선도 워치독 — DDS lifespan과 별개
     source_ts: SourceTsSpec | None = None
-    flexcontainer: dict[str, Any] | None = None  # {type, cnd, field_map} — FCNT 게이트 조건5
     role: str | None = None
     group: str | None = None
     leaf: str = ""  # oneM2M 리프 이름 (sanitize 적용)
@@ -94,9 +91,6 @@ class ServiceSpec:
     srv_type: str | None
     qos: QoSSpec | None = None  # None = rclpy 서비스 기본 QoS
     timeout_ms: int = 5000
-    request_fields: list[str] | None = None
-    response_fields: list[str] | None = None
-    request_template: dict[str, Any] = field(default_factory=dict)
     leaf: str = ""
     rel_path: str = ""
     access_enabled: bool = False
@@ -110,12 +104,6 @@ class ActionSpec:
     interface: str
     action_type: str | None
     qos: dict[str, QoSSpec] = field(default_factory=dict)  # 채널 -> QoSSpec
-    feedback: FeedbackMode = "log"
-    feedback_sample: SampleSpec | None = None
-    goal_fields: list[str] | None = None
-    feedback_fields: list[str] | None = None
-    result_fields: list[str] | None = None
-    goal_template: dict[str, Any] = field(default_factory=dict)
     timeout_ms: int = 0  # 0 = IPE 측 타임아웃 없음
     leaf: str = ""
     rel_path: str = ""

@@ -150,6 +150,6 @@ CONFIG = {
             "access": {"enabled": not OBSERVE_ONLY},
         },
     },
-    "naming": {"path_style": "nested", "sanitize": "_"},
+    "d2": {"services": [], "actions": []},  # IPE가 서버로 제공할 oneM2M 기능
     "bridge": {"topics": [], "services": [], "actions": []},
 }
