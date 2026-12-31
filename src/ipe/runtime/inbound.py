@@ -23,7 +23,7 @@ from ipe.onem2m.catchup import CatchUpSweeper
 from ipe.onem2m.notification import Notification
 from ipe.onem2m.resource_ops import ResourceOps
 from ipe.runtime.dispatcher import InboundEvent
-from ipe.runtime.exposure import ExposureServers
+from ipe.runtime.exposure import CANCEL_TIMEOUT_PREFIX, ExposureServers
 from ipe.runtime.queues import InboundQueue
 from ipe.runtime.state import StatePersistence
 
@@ -188,6 +188,7 @@ class InboundProcessor:
         ct: str | None,
         et: str | None = None,
         cr: str | None = None,
+        rn: str | None = None,
     ) -> str:
         notif = Notification(
             vrq=False,
@@ -197,6 +198,7 @@ class InboundProcessor:
             cin_ri=cin_ri,
             cin_ct=ct,
             cin_et=et,
+            cin_rn=rn,
             con=con,
             raw={},
         )
@@ -225,6 +227,12 @@ class InboundProcessor:
                 "ipeHealth", "warning", {"event": "unknownRoute", "path_key": path_key}
             )
             return "invalid"
+        if (
+            ev.kind == "d2_cres"
+            and isinstance(notif.cin_rn, str)
+            and notif.cin_rn.startswith(CANCEL_TIMEOUT_PREFIX)
+        ):
+            return "denied"
         if notif.cr is not None and notif.cr == self.registry.aei:
             return "denied"  # 알림 루프 방지 불변식 (cr == 자기 aei)
         if ev.kind.startswith("d2_") and notif.cr and not self.servers.is_responder(ev, notif.cr):

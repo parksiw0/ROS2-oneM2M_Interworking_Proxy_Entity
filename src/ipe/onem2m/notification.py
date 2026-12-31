@@ -32,6 +32,7 @@ class Notification:
     con: dict[str, Any] | None
     raw: dict[str, Any]
     cin_et: str | None = None
+    cin_rn: str | None = None
     fcnt_key: str | None = None  # 특화 rep 루트 키, 예 "ros:tqos"
     fcnt: dict[str, Any] | None = None
     st: int | None = None  # FCNT stateTag — 멱등 키 재료
@@ -82,6 +83,7 @@ def parse_notification(body: Any) -> Notification | None:
         cin_ri=cin.get("ri"),
         cin_ct=cin.get("ct"),
         cin_et=cin.get("et"),
+        cin_rn=cin.get("rn"),
         con=_parse_con(cin.get("con")),
         raw=body,
         fcnt_key=fcnt_key,

@@ -84,6 +84,33 @@ class InvocationTests(unittest.TestCase):
         self.processor.servers.receive.assert_called_once()
         self.assertEqual(self.processor.servers.receive.call_args.args[0].event_id, "id2")
 
+    def test_own_cancel_timeout_cannot_reject_the_next_goal(self):
+        from ipe.onem2m.notification import parse_notification
+        from ipe.runtime.exposure import CANCEL_TIMEOUT_PREFIX
+
+        self.processor.registry.routes.add("cres", "d2_cres", "d2", "/lab")
+        body = {"returnCode": 1, "goalsNowCanceling": []}
+        rn = CANCEL_TIMEOUT_PREFIX + "123"
+        cin = {"ri": "own", "rn": rn, "con": body}
+        notif = parse_notification({"m2m:sgn": {"nev": {"net": 3, "rep": {"m2m:cin": cin}}}})
+        self.assertEqual(self.processor.on_notify("cres", notif), "denied")
+        self.assertEqual(self.processor.catchup_admit("cres", "own", body, None, rn=rn), "ignored")
+        self.assertEqual(self.processor.catchup_admit("cres", "peer", body, None, rn="other"), "ok")
+
+    def test_live_and_recovered_cancel_responses_keep_resource_name(self):
+        from ipe.onem2m.notification import parse_notification
+
+        self.processor.registry.routes.add("cres", "d2_cres", "d2", "/lab")
+        self.processor.servers.receive = Mock()
+        body = {"returnCode": 1, "goalsNowCanceling": []}
+        cin = {"ri": "live", "rn": "live-name", "con": body}
+        notif = parse_notification({"m2m:sgn": {"nev": {"net": 3, "rep": {"m2m:cin": cin}}}})
+        self.assertEqual(self.processor.on_notify("cres", notif), "ok")
+        self.processor.catchup_admit("cres", "old", body, None, rn="old-name")
+        self.processor.drain()
+        calls = self.processor.servers.receive.call_args_list
+        self.assertEqual([call.args[0].cin_rn for call in calls], ["live-name", "old-name"])
+
     def test_service(self):
         with self.assertLogs("ipe", "ERROR"):
             self.assertEqual(self.submit("service", {"requestId": "abc"}), "invalid")

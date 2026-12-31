@@ -79,6 +79,72 @@ class ExposureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ep.pending["rslt", "gid"].result()["status"], 5)
         self.assertEqual(ep.states.status["gid"], 3)
 
+    def active_goal(self):
+        ep = self.servers.endpoints["actions", "/api/lookup"]
+        handle = Mock(request=LookupTransform.Goal(), is_active=True)
+        goal = Goal("gid", handle)
+        ep.goals["gid"] = ep.accepted[id(handle.request)] = goal
+        ep.transition("gid", 1)
+        ep.transition("gid", 2)
+        return ep, handle
+
+    async def test_late_rejections_do_not_hide_a_matching_acceptance(self):
+        ep, handle = self.active_goal()
+        self.assertEqual(await ep.cancel(handle), CancelResponse.REJECT)
+        old = ep.outbound.put_terminal.call_args_list[-2].args[0]
+        self.assertEqual(old.content, {"goalID": "gid"})
+
+        def reply(*args, **kwargs):
+            current = ep.outbound.put_terminal.call_args.args[0]
+            self.assertNotEqual(current.rn, old.rn)
+            accepted = {"returnCode": 0, "goalsNowCanceling": [{"goalID": "gid"}]}
+            ep.receive("cres", accepted, old.rn)
+            for code in (1, 2, 3):
+                rejection = {"returnCode": code, "goalsNowCanceling": []}
+                ep.receive("cres", rejection, old.rn)
+                ep.receive("cres", rejection)
+            self.assertFalse(ep.pending["cres", "gid"].done())
+            ep.receive("cres", accepted)
+
+        self.node.create_timer.side_effect = reply
+        self.assertEqual(await ep.cancel(handle), CancelResponse.ACCEPT)
+        self.assertEqual(ep.states.status["gid"], 3)
+
+    async def test_one_late_rejection_cannot_mask_another_timeout(self):
+        ep, handle = self.active_goal()
+        self.assertEqual(await ep.cancel(handle), CancelResponse.REJECT)
+
+        def late(_, expire, **kwargs):
+            ep.receive("cres", {"returnCode": 1, "goalsNowCanceling": []})
+            expire()
+
+        self.node.create_timer.side_effect = late
+        self.assertEqual(await ep.cancel(handle), CancelResponse.REJECT)
+        self.assertEqual([c for c, _ in self.writes if c == "cres"], ["cres", "cres"])
+        self.assertEqual(ep.states.status["gid"], 2)
+
+    async def test_named_rejection_is_immediate_and_anonymous_waits_for_acceptance(self):
+        ep, handle = self.active_goal()
+
+        def reply(_, expire, **kwargs):
+            current = ep.outbound.put_terminal.call_args.args[0]
+            ep.receive(
+                "cres", {"returnCode": 1, "goalsNowCanceling": []}, current.rn if echo else None
+            )
+            self.assertEqual(ep.pending["cres", "gid"].done(), echo)
+            expire()
+
+        self.node.create_timer.side_effect = reply
+        for echo in (False, True):
+            with self.subTest(echo=echo):
+                self.assertEqual(await ep.cancel(handle), CancelResponse.REJECT)
+        self.assertEqual(ep.states.status["gid"], 2)
+        self.assertFalse(any(channel == "cres" for channel, _ in self.writes))
+        # No provisional response should leak into a later timeout.
+        self.node.create_timer.side_effect = lambda _, expire, **kw: expire()
+        self.assertEqual(await ep.cancel(handle), CancelResponse.REJECT)
+        self.assertEqual(self.writes[-1], ("cres", {"returnCode": 1, "goalsNowCanceling": []}))
+
     async def test_service_timeout(self):
         self.assertEqual(self.paths, {"res", "gres", "cres", "rslt", "fbck", "decisions"})
         ep = self.servers.endpoints["services", "/api/set"]

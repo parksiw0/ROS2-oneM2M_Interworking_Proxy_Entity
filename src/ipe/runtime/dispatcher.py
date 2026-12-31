@@ -39,6 +39,7 @@ class InboundEvent:
     dedup_corr: str | None = None  # admission이 실제 사용한 멱등 키(드레인과 일치 필수)
     spec: Any = None  # _bind_* 내부 이벤트의 운반체
     meta: dict[str, Any] | None = None  # Route.meta 사본 (qos_update: direction)
+    cin_rn: str | None = None
 
 
 @dataclass
@@ -136,6 +137,7 @@ class RouteTable:
             event_id=notif.cin_ri,
             payload=notif.con,
             ct=notif.cin_ct,
+            cin_rn=notif.cin_rn,
             et=notif.cin_et,
             meta=dict(r.meta) if r.meta else None,
         )

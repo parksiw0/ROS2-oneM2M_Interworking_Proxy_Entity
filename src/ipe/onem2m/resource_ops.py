@@ -527,7 +527,7 @@ class ResourceOps:
                     con = json.loads(con)  # JSON이 아니면 원문 문자열 유지
             out.append({
                 "ri": cin.get("ri"), "ct": cin.get("ct"), "et": cin.get("et"),
-                "cr": cin.get("cr"), "con": con,
+                "cr": cin.get("cr"), "rn": cin.get("rn"), "con": con,
             })
         out.sort(key=lambda c: c["ct"] or "")
         return out

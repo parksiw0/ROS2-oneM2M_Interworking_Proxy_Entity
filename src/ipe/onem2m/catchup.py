@@ -16,8 +16,10 @@ from ipe.core.payload import ct_to_epoch, epoch_to_onem2m_ts
 
 log = logging.getLogger(__name__)
 
-# admission_fn(path_key, cin_ri, con, ct, et, cr) -> 'ok'|'duplicate'|'overflow'|'invalid'|'denied'
-AdmissionFn = Callable[[str, str, dict[str, Any] | None, str | None, str | None, str | None], str]
+# admission_fn(path_key, cin_ri, con, ct, et, cr, rn) -> 'ok'|'duplicate'|'overflow'|'invalid'|'denied'
+AdmissionFn = Callable[
+    [str, str, dict[str, Any] | None, str | None, str | None, str | None, str | None], str
+]
 
 
 class CatchUpSweeper:
@@ -100,7 +102,13 @@ class CatchUpSweeper:
             if marker is not None and ct is not None and ct < marker:
                 continue
             verdict = self.admission_fn(
-                path_key, cin.get("ri", ""), cin.get("con"), ct, cin.get("et"), cin.get("cr")
+                path_key,
+                cin.get("ri", ""),
+                cin.get("con"),
+                ct,
+                cin.get("et"),
+                cin.get("cr"),
+                cin.get("rn"),
             )
             if verdict in ("overflow", "denied"):
                 break
