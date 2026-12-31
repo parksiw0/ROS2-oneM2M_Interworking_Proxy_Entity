@@ -40,14 +40,11 @@ from ipe.qos.configuration import (
 from ipe.qos.models import ACTION_QOS_CHANNELS, QoSSpec
 from ipe.runtime.naming import (
     RobotSpec,
-    apply_captures,
-    interface_segments,
     match_pattern,
     pattern_specificity,
     resolve_robot,
-    robot_ae,
+    resource_path,
     sanitize_segment,
-    unresolved_captures,
 )
 
 log = logging.getLogger("ipe.runtime.planning")
@@ -75,6 +72,7 @@ class ResolvedConfig:
     topics: list[TopicSpec] = field(default_factory=list)
     services: list[ServiceSpec] = field(default_factory=list)
     actions: list[ActionSpec] = field(default_factory=list)
+    graph: Discovered = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -88,7 +86,7 @@ class ResolveError(Exception):
 _BUILTIN_SENSOR_DATA = QoSSpec(
     reliability="BEST_EFFORT", durability="VOLATILE", history="KEEP_LAST", depth=5
 )
-_DISCOVERY_REPRESENTATION = "latest"
+_DISCOVERY_REPRESENTATION = "historical"
 _BUILTIN_FEEDBACK_SAMPLE_MS = 500
 
 # 내장 deny: 숨김 인터페이스('_'로 시작하는 세그먼트 — */_action/* 내부 포함)와
@@ -324,44 +322,6 @@ def _robot_for(
 # ---------------------------------------------------------------------------
 
 
-def _substituted(template: str, captures: dict[str, str], interface: str, what: str) -> str:
-    out = apply_captures(template, captures)
-    leftover = unresolved_captures(out)
-    if leftover:
-        raise ResolveError(
-            f"interface '{interface}': {what} '{template}' has unresolved "
-            f"capture(s) {leftover} — captures must come from this rule's "
-            f"'match' pattern (§4.4.3)"
-        )
-    return out
-
-
-def _rel_path(
-    robot: RobotSpec,
-    interface: str,
-    merged: dict[str, Any],
-    naming: dict[str, Any],
-    captures: dict[str, str],
-) -> tuple[str, str]:
-    sanitize = naming.get("sanitize", "_")
-    style = naming.get("path_style", "nested")
-    if merged.get("path"):
-        templ = _substituted(merged["path"], captures, interface, "path")
-        segs = [sanitize_segment(s, sanitize) for s in templ.strip("/").split("/") if s]
-    else:
-        alias = merged.get("alias") or merged.get("alias_template")
-        if alias:
-            alias = _substituted(alias, captures, interface, "alias")
-        segs = interface_segments(robot, interface, style, sanitize, alias)
-    leaf = segs[-1] if segs else sanitize_segment(robot.id)
-    return "/".join(segs), leaf
-
-
-# ---------------------------------------------------------------------------
-# 소형 필드 빌더
-# ---------------------------------------------------------------------------
-
-
 def _sample(d: dict[str, Any] | None) -> SampleSpec | None:
     if not d:
         return None
@@ -510,7 +470,7 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
     services = _resolve_services(bridge.get("services", []), discovered, ctx)
     actions = _resolve_actions(bridge.get("actions", []), discovered, ctx)
 
-    _check_collisions(topics, services, actions, by_id, cse.ae_name)
+    _check_collisions(topics, services, actions)
     if discovered is not None and mode == "auto-expose":
         # 설정 없는 실행에서는 실제 Binding Plan에 포함된 Robot만 Skeleton을
         # 만든다. Namespace에서 동적으로 식별된 경우 기본 catch-all Robot은
@@ -537,6 +497,7 @@ def resolve(config: dict[str, Any], discovered: Discovered | None = None) -> Res
         topics=topics,
         services=services,
         actions=actions,
+        graph=discovered or {},
         raw=config,
     )
 
@@ -628,7 +589,8 @@ def _iter_candidates(kind, rules, discovered, ctx: _Ctx, dblock, check=None):
             owner_namespaces=owners,
             infer_interface_namespace=(src == "discovery-default"),
         )
-        rel, leaf = _rel_path(robot, interface, merged, ctx.naming, caps)
+        rel = resource_path(interface)
+        leaf = rel.rsplit("/", 1)[-1]
         yield interface, types, merged, caps, src, robot, rel, leaf
 
 
@@ -804,51 +766,22 @@ def _resolve_actions(rules, discovered, ctx: _Ctx) -> list[ActionSpec]:
 
 
 # ---------------------------------------------------------------------------
-# 유일성 불변식(B1): 키는 AE까지 포함한 최종 절대 oneM2M 경로 + 뷰 세그먼트이며
-# robot_id는 경로 입력일 뿐이다. `both` 표현은 기본 경로와 latest/history 뷰를
-# 모두 점유한다.
-# ---------------------------------------------------------------------------
-
-
 def _check_collisions(
-    topics: list[TopicSpec],
-    services: list[ServiceSpec],
-    actions: list[ActionSpec],
-    by_id: dict[str, RobotSpec],
-    shared_ae: str,
+    topics: list[TopicSpec], services: list[ServiceSpec], actions: list[ActionSpec]
 ) -> None:
-    seen: dict[str, str] = {}
-
-    def chk(robot_id: str, branch: str, rel: str, who: str, views: tuple[str, ...] = ("",)) -> None:
-        ae = robot_ae(by_id[robot_id], shared_ae)
-        for view in views:
-            # 공유 AE에서도 robot CNT가 최상위 격리 경계다. rel_path에는 더 이상
-            # robot 세그먼트를 중복 저장하지 않는다.
-            robot = sanitize_segment(robot_id)
-            key = f"{ae}/robots/{robot}/{branch}/{rel}{view}"
-            if key in seen:
-                raise ResolveError(
-                    f"oneM2M path collision: '{key}' claimed by both "
-                    f"'{seen[key]}' and '{who}'. Disambiguate with a distinct "
-                    f"'path'/'alias', include '{{robot}}' in the path, or enable "
-                    f"ae_per_robot (§4.5)."
-                )
-            seen[key] = who
-
-    for t in topics:
-        who = f"{t.interface} (robot={t.robot_id})"
-        # "/qos" 뷰는 qos FCNT 자리(QoS_FCNT_설계서 §4.4) — 사용자 경로의 선점을 조기 검출
-        views = (
-            ("", "/last", "/hist", "/state", "/qos") if t.representation == "both" else ("", "/qos")
-        )
-        if t.direction in ("observe", "both"):
-            chk(t.robot_id, "topics/observe", t.rel_path, who, views)
-        if t.direction in ("command", "both"):
-            chk(t.robot_id, "topics/command", t.rel_path, who, ("", "/qos"))
-    for s in services:
-        chk(s.robot_id, "services", s.rel_path, f"{s.interface} (robot={s.robot_id})", ("", "/qos"))
-    for a in actions:
-        chk(a.robot_id, "actions", a.rel_path, f"{a.interface} (robot={a.robot_id})", ("", "/qos"))
+    # An entity may be a namespace prefix, but never reuse one of its channels.
+    for group, channels in (
+        ([t for t in topics if t.direction != "command"], {"data", "meta"}),
+        ([t for t in topics if t.direction != "observe"], {"data", "meta"}),
+        (services, {"meta", "req", "res"}),
+        (actions, {"meta", "greq", "gres", "stat", "fbck", "creq", "cres", "rslt"}),
+    ):
+        paths = {item.rel_path for item in group}
+        for path in paths:
+            parts = path.split("/")
+            for i, part in enumerate(parts):
+                if part in channels and "/".join(parts[:i]) in paths:
+                    raise ResolveError(f"oneM2M channel path collision: {path}")
 
 
 def _resolve_qos(value, profiles, missing):

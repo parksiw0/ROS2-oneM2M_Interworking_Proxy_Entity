@@ -184,6 +184,9 @@ class InboundProcessor:
             return "invalid"
         if notif.cr is not None and notif.cr == self.registry.aei:
             return "denied"  # 알림 루프 방지 불변식 (cr == 자기 aei)
+        if notif.net != 3 or not notif.cin_ri or notif.con is None:
+            log.error("invalid CIN notification on %s", path_key)
+            return "invalid"
         if ev.kind == "decision":
             corr = ev.event_id or ev.correlation_id or ""
         elif ev.kind == "cancel":
@@ -291,7 +294,6 @@ class InboundProcessor:
             self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
             return
         payload = dict(ev.payload or {})
-        payload.pop("commandId", None)
         outcome = self.cmd_mgr.dispatch(
             spec,
             payload,
@@ -300,6 +302,8 @@ class InboundProcessor:
             cin_expires_at=expiration_to_epoch(ev.et, cse_timezone=self.registry.rc.cse.timezone),
             expiration_present=ev.et is not None,
         )
+        if outcome.status == "rejected":
+            log.error("command rejected on %s: %s", ev.interface, outcome.detail)
         if outcome.published:
             self.adapter.track_command_ack(
                 spec, corr, self.registry.rc.policy.get("command_ack_timeout_ms", 5000)

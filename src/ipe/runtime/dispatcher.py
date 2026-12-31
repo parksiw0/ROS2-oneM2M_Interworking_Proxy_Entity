@@ -15,8 +15,8 @@ from typing import Any
 from ipe.onem2m.notification import Notification
 
 # A cancel targets goalId but uses the CIN event_id for admission deduplication.
-CORRELATION_FIELDS: dict[str, str] = {
-    "command": "commandId",
+CORRELATION_FIELDS: dict[str, str | None] = {
+    "command": None,
     "service": "requestId",
     "action_goal": "goalId",
     "cancel": "goalId",
@@ -124,8 +124,9 @@ class RouteTable:
         if r is None:
             return None
         corr = None
-        if notif.con is not None:
-            corr = notif.con.get(CORRELATION_FIELDS[r.kind])
+        field_name = CORRELATION_FIELDS[r.kind]
+        if notif.con is not None and field_name:
+            corr = notif.con.get(field_name)
         return InboundEvent(
             kind=r.kind,
             robot_id=r.robot_id,

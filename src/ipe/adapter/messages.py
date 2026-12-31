@@ -1,6 +1,6 @@
 """rosidl dict 형태 <-> IPE 정준(canonical) JSON 트랜스코더 (DESIGN §3.3).
 
-SLOT_TYPES 인트로스펙션만으로 양방향 변환한다(타입별 코드 없음). 읽기: byte 배열 ->
+SLOT_TYPES 인트로스펙션만으로 양방향 변환한다(타입별 코드 없음). 읽기: 가변 길이 byte 시퀀스 ->
 base64, 스칼라 byte -> int, NaN/Inf는 치환 없이 통과(normalize 소관). 쓰기: 미지 필드·
 NaN/Inf·범위/길이 위반 모두 거부, int64_as_string이면 2^53 초과 int64 값은 문자열로 오간다.
 """
@@ -111,7 +111,11 @@ def _join(path: str, name: str) -> str:
 
 def _is_byte_sequence(slot: AbstractNestedType) -> bool:
     vt = slot.value_type
-    return isinstance(vt, BasicType) and vt.typename in _BYTE_ARRAY_TYPENAMES
+    return (
+        not isinstance(slot, Array)
+        and isinstance(vt, BasicType)
+        and vt.typename in _BYTE_ARRAY_TYPENAMES
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -261,8 +265,7 @@ def from_canonical(
     """정준 dict를 ``set_message_fields(msg_class(), ...)``용으로 검증·강제 변환.
 
     엄격 검증: 미지 필드, NaN/Inf, 타입 불일치, 범위 초과, 고정/제한 길이 위반은
-    모두 문제 필드 경로를 담은 :class:`TranscodeError`. 누락 필드는 허용
-    (rosidl 기본값 적용).
+    모두 문제 필드 경로를 담은 :class:`TranscodeError`. 외부 입력은 중첩 필드도 필수다.
     """
     _require_rosidl()
     return _write_struct(canonical, msg_class, "", int64_as_string)
@@ -274,10 +277,12 @@ def _write_struct(value: Any, msg_class: type, path: str, i64s: bool) -> dict[st
             path, f"expected object for {msg_class.__name__}, got {type(value).__name__}"
         )
     slots = dict(_iter_fields(msg_class))
+    slots.pop(_EMPTY_STRUCT_MEMBER, None)
+    for name in slots:
+        if name not in value:
+            raise TranscodeError(_join(path, name), "missing required field")
     out: dict[str, Any] = {}
     for key, item in value.items():
-        if key == _EMPTY_STRUCT_MEMBER:
-            continue
         if key not in slots:
             raise TranscodeError(
                 _join(path, str(key)),
@@ -369,11 +374,7 @@ def _check_length(n: int, slot: AbstractNestedType, path: str) -> None:
 
 
 def _write_sequence(value: Any, slot: AbstractNestedType, path: str, i64s: bool) -> Any:
-    if _is_byte_sequence(slot):
-        if not isinstance(value, str):
-            raise TranscodeError(
-                path, f"expected base64 string for byte array, got {type(value).__name__}"
-            )
+    if _is_byte_sequence(slot) and isinstance(value, str):
         try:
             raw = base64.b64decode(value, validate=True)
         except (binascii.Error, ValueError) as exc:

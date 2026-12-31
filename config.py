@@ -136,7 +136,7 @@ CONFIG = {
     "defaults": {
         # qos를 생략하면 sensor_data를 기준으로 publisher와 자동 조정합니다.
         # qos를 명시하면 해당 필드는 사용자가 요청한 값으로 취급합니다.
-        "topic_observe": {"representation": "latest"},
+        "topic_observe": {"representation": "historical"},
         "topic_command": {
             "qos": "command",
             "command": {"max_age_ms": 5000},
@@ -150,6 +150,6 @@ CONFIG = {
             "access": {"enabled": not OBSERVE_ONLY},
         },
     },
-    "naming": {"path_style": "flat", "sanitize": "_"},
+    "naming": {"path_style": "nested", "sanitize": "_"},
     "bridge": {"topics": [], "services": [], "actions": []},
 }

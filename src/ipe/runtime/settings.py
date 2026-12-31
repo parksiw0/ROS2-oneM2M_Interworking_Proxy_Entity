@@ -86,7 +86,9 @@ def _check_semantics(cfg: dict[str, Any]) -> None:
     except QoSConfigError as exc:
         raise ConfigError(str(exc)) from exc
     _check_termination_invariant(cfg)
-    _check_flexcontainer(cfg)
+    for _, where, _, item in _bridge_items(cfg):
+        if any(k in item for k in ("path", "alias", "alias_template", "flexcontainer")):
+            raise ConfigError(f"{where}: Approach A uses the full ROS name and CNT/CIN")
 
 
 def _check_cse_protocol(cfg: dict[str, Any]) -> None:
@@ -108,20 +110,6 @@ def _check_cse_protocol(cfg: dict[str, Any]) -> None:
             "from cse.cse_base (the CSE resource name). "
             "e.g. cse_base: TinyIoT, cse_id: tinyiot"
         )
-
-
-def _check_flexcontainer(cfg: dict[str, Any]) -> None:
-    # FCNT는 latest-state 의미 전용 — historical/sampled에 선언하면 오류
-    defaults_rep = ((cfg.get("defaults") or {}).get("topic_observe") or {}).get("representation")
-    for kind, where, _i, item in _bridge_items(cfg):
-        if kind != "topics" or "flexcontainer" not in item:
-            continue
-        rep = item.get("representation") or defaults_rep
-        if rep not in ("latest", "both"):
-            raise ConfigError(
-                f"{where}: flexcontainer requires representation latest|both "
-                f"(got {rep!r}) — FCNT is latest-state only"
-            )
 
 
 def _bridge_items(cfg: dict[str, Any]) -> Iterator[tuple[str, str, int, dict[str, Any]]]:
@@ -373,7 +361,7 @@ CONFIG_SCHEMA: dict[str, Any] = {
         "schema": {
             "path_style": {
                 "type": "string",
-                "allowed": ["flat", "nested", "aliased"],
+                "allowed": ["nested"],
                 "default": "nested",
             },
             "sanitize": {"type": "string", "default": "_"},

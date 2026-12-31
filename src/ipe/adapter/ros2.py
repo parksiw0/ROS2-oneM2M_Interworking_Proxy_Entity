@@ -268,6 +268,7 @@ class GenericROS2Adapter:
         )
 
         topics: list[tuple[str, list[str]]] = []
+        topic_info: dict[str, Any] = {}
         topic_directions: dict[str, str] = {}
         topic_owners: dict[str, list[str]] = {}
         for name, types in self.node.get_topic_names_and_types():
@@ -282,6 +283,13 @@ class GenericROS2Adapter:
                 publishers, subscriptions = [], []
             if not publishers and not subscriptions:
                 continue
+            topic_info[name] = {
+                "publishers": [
+                    {**endpoint_to_peer(x, "pub"), "depth": x.qos_profile.depth}
+                    for x in publishers
+                ],
+                "subscriberCount": len(subscriptions),
+            }
             topic_directions[name] = (
                 "both" if publishers and subscriptions else "observe" if publishers else "command"
             )
@@ -346,6 +354,7 @@ class GenericROS2Adapter:
         services = [(n, t) for n, t in services if "/_action/" not in n]
         return {
             "topics": topics,
+            "topic_info": topic_info,
             "services": [(n, list(t)) for n, t in services],
             "actions": [(n, list(t)) for n, t in actions],
             "topic_directions": topic_directions,

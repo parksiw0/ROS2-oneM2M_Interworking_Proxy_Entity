@@ -52,7 +52,6 @@ logs/
 measurements/
 *.csv
 *.json.gz
-tests/
 tools/
 
 # Generated experiment results and plots

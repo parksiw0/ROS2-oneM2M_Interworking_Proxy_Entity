@@ -51,9 +51,9 @@ def explain(rc: ResolvedConfig, log: logging.Logger) -> None:
         log.info("--- topics (%d) ---", len(rc.topics))
     for t in sorted(rc.topics, key=lambda x: (x.robot_id, x.interface)):
         branch = {
-            "observe": "topics/observe",
-            "command": "topics/command",
-            "both": "topics/observe+topics/command",
+            "observe": "d1/topics",
+            "command": "d2/topics",
+            "both": "d1/topics+d2/topics",
         }[t.direction]
         qos_text = _qos_str(t.qos_for("observe" if t.direction != "command" else "command"))
         if t.direction == "both":
@@ -65,13 +65,13 @@ def explain(rc: ResolvedConfig, log: logging.Logger) -> None:
     if rc.services:
         log.info("--- services (%d) ---", len(rc.services))
     for s in sorted(rc.services, key=lambda x: (x.robot_id, x.interface)):
-        log.info("  [%s] %-32s -> services/%s | %s | timeout=%dms | rule:%s",
+        log.info("  [%s] %-32s -> d1/services/%s | %s | timeout=%dms | rule:%s",
                  s.robot_id, s.interface, s.rel_path, s.srv_type or "(type@discovery)",
                  s.timeout_ms, s.source_rule)
     if rc.actions:
         log.info("--- actions (%d) ---", len(rc.actions))
     for a in sorted(rc.actions, key=lambda x: (x.robot_id, x.interface)):
-        log.info("  [%s] %-32s -> actions/%s | %s | feedback=%s | rule:%s",
+        log.info("  [%s] %-32s -> d1/actions/%s | %s | feedback=%s | rule:%s",
                  a.robot_id, a.interface, a.rel_path, a.action_type or "(type@discovery)",
                  a.feedback, a.source_rule)
 

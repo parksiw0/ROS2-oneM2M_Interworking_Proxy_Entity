@@ -8,7 +8,6 @@ NaN/Inf 리터럴을 거부하지만 null은 받는다). bytes는 트랜스코�
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -126,38 +125,6 @@ def normalize_ir(ir: TopicIR, selected_fields: list[str] | None = None) -> dict[
         "ingest_ts": ir["ingest_ts"],
         "fields": project_fields(ir["payload"], selected_fields),
     }
-
-
-def build_cin_content(normalized: dict[str, Any], ir: Mapping[str, Any]) -> dict[str, Any]:
-    """CIN con 본문 {seq, source_ts, ingest_ts, topic, robot, data} 생성."""
-    source_ts = ir.get("source_ts")
-    return {
-        "seq": ir["seq"],
-        "source_ts": epoch_to_onem2m_ts(source_ts) if source_ts is not None else None,
-        "ingest_ts": epoch_to_onem2m_ts(ir["ingest_ts"]),
-        "topic": normalized["topic"],
-        "robot": normalized["robot"],
-        "data": normalized["fields"],
-    }
-
-
-def build_reference_content(meta: dict[str, Any]) -> dict[str, Any]:
-    """레퍼런스 con 본문(메타데이터만, payload 본문 없음) 생성.
-
-    스키마: {kind: "reference", mime, size_bytes, hash?, seq, source_ts, note}.
-    ``hash``는 선택이며 주어졌을 때만 넣는다.
-    """
-    out: dict[str, Any] = {
-        "kind": "reference",
-        "mime": meta.get("mime"),
-        "size_bytes": meta.get("size_bytes"),
-        "seq": meta.get("seq"),
-        "source_ts": meta.get("source_ts"),
-        "note": meta.get("note"),
-    }
-    if meta.get("hash") is not None:
-        out["hash"] = meta["hash"]
-    return out
 
 
 def build_fcnt_attrs(

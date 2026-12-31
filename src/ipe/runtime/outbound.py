@@ -90,6 +90,7 @@ def decode_operation(payload: str, queue_class: str, legacy_key: str | None) -> 
         rn=data.get("rn"),
         et=data.get("et"),
         expires_at=expires_at,
+        anomaly=data.get("anomaly"),
         oversized=data.get("oversized", False),
         anomalous=data.get("anomalous", False),
         reliable=data.get("reliable", False),
@@ -259,7 +260,7 @@ class OutboundProcessor:
                 "event": "anomalyDetected",
                 "interface": op.interface,
                 "robot": op.robot_id,
-                "anomaly": (op.content or {}).get("anomaly"),
+                "anomaly": op.anomaly,
             },
         )
 

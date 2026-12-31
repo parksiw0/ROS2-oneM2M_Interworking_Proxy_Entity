@@ -433,11 +433,11 @@ class BindingManager:
         # route/path/ResolvedConfig은 하나의 executor callback에서 세대 교체된다.
         self.registry.rc = pending.rc
         self.provisioner.rc = pending.rc
-        self.absorb_provision(pending.provision)
         for key, spec in pending.removals:
             self._unbind_plan_spec(key, spec)
             self.inbound.terminate_inflight(spec.robot_id, spec.interface)
 
+        self.absorb_provision(pending.provision)
         self.lifecycle.set(
             IPEState.RUNNING, IPEPhase.IDLE, health=IPEHealth.HEALTHY, next_generation=True
         )
@@ -558,7 +558,7 @@ class BindingManager:
         if key[0] != "topic":
             return 1
         return int(spec.direction in ("observe", "both")) + int(
-            spec.direction in ("command", "both")
+            spec.direction in ("command", "both") and spec.access_enabled
         )
 
     def _remove_interfaces(self, items: list[tuple[Any, Any]]) -> None:
@@ -616,6 +616,7 @@ class BindingManager:
 
         additions = [(key, spec) for key, spec in desired.items() if key not in active]
         if not additions and not removals:
+            self.provisioner.refresh_topics(snap)
             return
 
         previous = self.provisioner.rc
@@ -675,7 +676,6 @@ class BindingManager:
             if iface in names:
                 if st["state"] != "present":
                     st.update(state="present", miss=0)
-                    self._mark_avail(robot, iface, True)
                     self.outbound.emit_event(
                         "nodeStatus",
                         "info",
@@ -695,29 +695,8 @@ class BindingManager:
                     )
             elif st["state"] != "vanished":
                 st["state"] = "vanished"
-                self._mark_avail(robot, iface, False)
                 self.outbound.emit_event(
                     "nodeStatus",
                     "warning",
                     {"event": "vanished", "interface": iface, "robot": robot},
                 )
-                self.inbound.terminate_inflight(robot, iface)
-
-    def _mark_avail(self, robot: str, iface: str, available: bool) -> None:
-        path = None
-        for view in ("history", "latest", "fcnt", "command", "request", "response", "result"):
-            path = self.registry.path_map.get((robot, iface, view))
-            if path:
-                break
-        if path is None:
-            return
-        try:
-            self.prov_ops.update_lbl(
-                path,
-                [
-                    f"ipe:available={'true' if available else 'false'}",
-                    f"ipe:lastSeen={time.time():.0f}",
-                ],
-            )
-        except Exception as e:
-            log.warning("availability lbl update failed for %s: %s", path, e)

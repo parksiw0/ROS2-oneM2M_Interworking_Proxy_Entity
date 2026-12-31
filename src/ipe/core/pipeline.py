@@ -18,10 +18,8 @@ from ipe.core.common import MinIntervalGate
 from ipe.core.filter import DeltaFilter, WindowAggregator
 from ipe.core.models import TopicIR, TopicSpec
 from ipe.core.payload import (
-    build_cin_content,
     build_fcnt_attrs,
     build_fcnt_update,
-    build_reference_content,
     epoch_to_onem2m_ts,
     normalize_ir,
 )
@@ -43,7 +41,7 @@ from ipe.qos.lifespan import expires_at as sample_expiry
 VIEWS_BY_REPRESENTATION: dict[str, tuple[str, ...]] = {
     "historical": ("history",),
     "latest": ("latest",),
-    "both": ("history", "latest"),
+    "both": ("history",),
     "sampled": ("history",),
 }
 
@@ -62,7 +60,8 @@ class Op:
     interface: str
     view: str  # "history" | "latest" | "fcnt" | 게시물 종류
     queue_class: str  # QUEUE_OBSERVE_LATEST | QUEUE_OBSERVE_BULK
-    oversized: bool = False  # 참조 콘텐츠로 강등됐으면 True
+    oversized: bool = False
+    anomaly: dict[str, Any] | None = None
     rn: str | None = None  # 결정적 resourceName(멱등 게시) — 없으면 CSE 생성
     anomalous: bool = False  # escalate된 이상값 — 호출자가 이벤트를 낸다(§7.4)
     et: str | None = None
@@ -138,14 +137,16 @@ class Pipeline:
         if spec.filter and not is_anomaly_filter and not self._apply_filter(spec, normalized, now):
             return []
 
-        content = build_cin_content(normalized, ir)
+        # TR-0079 §9.2.3.2: con contains only the ROS message.
+        content = normalized["fields"]
+        anomaly = None
         if is_anomaly_filter and (anomalous or a_mode == "tag"):
-            content["anomaly"] = {
+            anomaly = {
                 "detector": flt.get("detector", "isolation_forest"),
                 "score": round(a_score, 4),
                 "isAnomaly": anomalous,
             }
-        content, oversized = self._guard_size(content)
+        oversized = len(json.dumps(content, ensure_ascii=False).encode()) > self.large_payload_bytes
         qos = ir.get("metadata", {}).get("applied_qos") or spec.qos_for("observe")
         if "lifespan_ms" not in spec.qos_explicit_fields:
             from dataclasses import replace
@@ -163,12 +164,6 @@ class Pipeline:
             return []
         reliable = qos.reliability == "RELIABLE"
         sample_id = uuid.uuid4().hex
-        content["sampleId"] = sample_id
-        if expires_at is not None:
-            content["expiresAt"] = expires_at
-            content["expirationBasis"] = (
-                "ddsSourceTimestamp" if basis == source_time else "ipeReceiveTime"
-            )
         expiration_time = (
             epoch_to_onem2m_ts(expires_at, self.cse_timezone) if expires_at is not None else None
         )
@@ -214,6 +209,7 @@ class Pipeline:
                     queue_class=queue_class,
                     oversized=oversized,
                     anomalous=escalated,
+                    anomaly=anomaly,
                     et=expiration_time,
                     expires_at=expires_at,
                     rn=f"sample_{sample_id}",
@@ -255,22 +251,3 @@ class Pipeline:
             normalized["fields"] = agg
             return True
         return True
-
-    def _guard_size(self, content: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        """직렬화된 con 크기 검사 — 초과 시 참조 콘텐츠로 강등."""
-        size = len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
-        if size <= self.large_payload_bytes:
-            return content, False
-        reference = build_reference_content(
-            {
-                "mime": "application/json",
-                "size_bytes": size,
-                "seq": content["seq"],
-                "source_ts": content["source_ts"],
-                "note": (
-                    f"payload exceeds large_payload_bytes "
-                    f"({size} > {self.large_payload_bytes}); body not transferred"
-                ),
-            }
-        )
-        return reference, True

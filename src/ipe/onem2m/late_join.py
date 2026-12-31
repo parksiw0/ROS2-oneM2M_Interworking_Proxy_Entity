@@ -67,12 +67,9 @@ class LateJoinReader:
         et = expiration_to_epoch(cin.get("et"), self.timezone)
         if cin.get("et") is not None and (et is None or time.time() >= et):
             return
-        expires = con.get("expiresAt")
-        if isinstance(expires, (int, float)) and time.time() >= expires:
-            return
-        identity = str(con.get("sampleId") or cin.get("ri") or "")
+        identity = str(cin.get("ri") or "")
         if not identity:
-            raise ValueError("CIN needs ri or sampleId for replay deduplication")
+            raise ValueError("CIN needs ri for replay deduplication")
         if identity in self._seen:
             return
         self.deliver(cin)

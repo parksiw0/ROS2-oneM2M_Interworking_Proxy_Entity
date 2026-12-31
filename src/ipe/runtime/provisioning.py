@@ -12,15 +12,24 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
+from ipe.core.pipeline import VIEWS_BY_REPRESENTATION
 from ipe.qos.history import container_attrs
-from ipe.runtime.naming import sanitize_segment
 from ipe.runtime.planning import ResolvedConfig
 
 log = logging.getLogger(__name__)
 
-IPE_ROOT_CNTS = ("robots", "status", "config")
-ROBOT_CNTS = ("topics", "services", "actions")
-TOPIC_CNTS = ("observe", "command")
+IPE_ROOT_CNTS = ("d1", "d2", "status", "config")
+ENTITY_CNTS = ("topics", "services", "actions")
+SERVICE_CHANNELS = {"request": "req", "response": "res"}
+ACTION_CHANNELS = {
+    "goal": "greq",
+    "goalResponse": "gres",
+    "actionStatus": "stat",
+    "feedback": "fbck",
+    "cancel": "creq",
+    "cancelResponse": "cres",
+    "result": "rslt",
+}
 STATUS_CNTS = (
     "topicHealth",
     "nodeStatus",
@@ -63,18 +72,12 @@ class Provisioner:
         self.poa_base = poa_base.rstrip("/")
         self.protocol = protocol
         self._lock = threading.Lock()
+        self._metadata: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
 
     def _ae_root(self) -> str:
         return f"/{self.rc.cse.cse_base}/{self.rc.cse.ae_name}"
-
-    def _robot_root(self, ae: str, robot_id: str) -> str:
-        robot = sanitize_segment(robot_id, self.rc.naming.get("sanitize", "_"))
-        return f"{ae}/robots/{robot}"
-
-    def _branch_root(self, ae: str, robot_id: str, branch: str) -> str:
-        return f"{self._robot_root(ae, robot_id)}/{branch}"
 
     def ensure_ae_identity(self) -> str:
         """AE를 등록(또는 재사용)하고 aei를 영속화한다. aei는 절대 추측하지 않는다."""
@@ -111,6 +114,7 @@ class Provisioner:
         prev = self.state.get_kv("csebase_ct")
         self.state.set_kv("csebase_ct", ct)
         if prev is not None and prev != ct:
+            self._metadata.clear()
             return "restarted"
         return None
 
@@ -127,14 +131,9 @@ class Provisioner:
         try:
             for name in IPE_ROOT_CNTS:
                 self.ops.ensure_cnt(ae, name)
-            for robot_id in rc.robots:
-                robot_root = self.ops.ensure_cnt(
-                    f"{ae}/robots", sanitize_segment(robot_id, rc.naming.get("sanitize", "_"))
-                )
-                for name in ROBOT_CNTS:
-                    self.ops.ensure_cnt(robot_root, name)
-                for name in TOPIC_CNTS:
-                    self.ops.ensure_cnt(f"{robot_root}/topics", name)
+            for direction in ("d1", "d2"):
+                for name in ENTITY_CNTS:
+                    self.ops.ensure_cnt(f"{ae}/{direction}", name)
             for name in STATUS_CNTS:
                 res.status_paths[name] = self.ops.ensure_cnt(f"{ae}/status", name)
             for name in CONFIG_CNTS:
@@ -153,23 +152,23 @@ class Provisioner:
                 continue
             try:
                 if t.direction in ("observe", "both"):
-                    self._provision_observe(res, ae, t)
+                    self._topic(res, ae, t, "d1")
                 if t.direction in ("command", "both") and t.access_enabled:
-                    self._provision_command(res, ae, t)
+                    self._topic(res, ae, t, "d2")
             except Exception as e:
                 res.errors.append(f"topic {t.interface}: {e}")
         for s in rc.services:
             if not s.srv_type or not s.access_enabled:
                 continue
             try:
-                self._provision_service(res, ae, s)
+                self._operation(res, ae, s, "services")
             except Exception as e:
                 res.errors.append(f"service {s.interface}: {e}")
         for a in rc.actions:
             if not a.action_type or not a.access_enabled:
                 continue
             try:
-                self._provision_action(res, ae, a)
+                self._operation(res, ae, a, "actions")
             except Exception as e:
                 res.errors.append(f"action {a.interface}: {e}")
         if res.errors:
@@ -185,57 +184,6 @@ class Provisioner:
         for seg in segs[:-1]:
             parent = self.ops.ensure_cnt(parent, seg)
         return str(self.ops.ensure_cnt(parent, segs[-1], mni=mni))
-
-    def _provision_observe(self, res: ProvisionResult, ae: str, t: Any) -> None:
-        base = self._branch_root(ae, t.robot_id, "topics/observe")
-        rep = t.representation
-        history_mni = container_attrs(
-            t.qos_for("observe"), self.rc.policy.get("history_keep_all_limit", 1000)
-        )["mni"]
-        if rep in ("latest",):
-            if t.flexcontainer and self._try_fcnt_leaf(res, base, t):
-                # FCNT 표현 토픽도 qos가 붙는다(T2: FCNT 자식 허용) — 3.5절 #2 해소
-                node = res.path_map[(t.robot_id, t.interface, "fcnt")]
-            else:
-                node = self._ensure_chain(base, t.rel_path, mni=history_mni)
-                res.path_map[(t.robot_id, t.interface, "latest")] = node
-        elif rep == "both":
-            node = self._ensure_chain(base, t.rel_path)
-            # CNT 이름에 latest/oldest/la/ol 금지 — tinyIoT 가상 리소스 예약어(rn invalid 405)
-            if not (t.flexcontainer and self._try_fcnt_child(res, node, t)):
-                res.path_map[(t.robot_id, t.interface, "latest")] = self.ops.ensure_cnt(
-                    node, "last", mni=history_mni
-                )
-            res.path_map[(t.robot_id, t.interface, "history")] = self.ops.ensure_cnt(
-                node, "hist", mni=history_mni
-            )
-        else:  # historical | sampled
-            node = self._ensure_chain(base, t.rel_path, mni=history_mni)
-            res.path_map[(t.robot_id, t.interface, "history")] = node
-
-    def _try_fcnt_leaf(self, res: ProvisionResult, base: str, t: Any) -> bool:
-        segs = [x for x in t.rel_path.split("/") if x]
-        parent = base
-        for seg in segs[:-1]:
-            parent = self.ops.ensure_cnt(parent, seg)
-        return self._try_fcnt(res, parent, segs[-1], t)
-
-    def _try_fcnt_child(self, res: ProvisionResult, parent: str, t: Any) -> bool:
-        return self._try_fcnt(res, parent, "state", t)
-
-    def _try_fcnt(self, res: ProvisionResult, parent: str, name: str, t: Any) -> bool:
-        """FCNT 생성 시도. 스키마 미등록(501) 등 실패는 CNT 폴백으로 — §9.2 게이트
-        조건 2·3의 런타임 판정이다."""
-        fc = t.flexcontainer
-        try:
-            path = self.ops.ensure_fcnt(parent, name, fc["cnd"], fc["type"])
-        except Exception as e:
-            res.fallbacks.append(
-                f"{t.interface}: FCNT({fc['type']}) unavailable, CNT fallback — {e}"
-            )
-            return False
-        res.path_map[(t.robot_id, t.interface, "fcnt")] = path
-        return True
 
     def _input_sub(
         self,
@@ -263,88 +211,107 @@ class Provisioner:
             "sub_ri": sub.ri,
         }
 
-    def _provision_command(self, res: ProvisionResult, ae: str, t: Any) -> None:
-        # 명령 CIN은 topic CNT에 직접 생성된다. SUB도 같은 CNT를 감시한다.
-        parent = self._ensure_chain(
-            self._branch_root(ae, t.robot_id, "topics/command"),
-            t.rel_path,
-            mni=container_attrs(
-                t.qos_for("command"), self.rc.policy.get("history_keep_all_limit", 1000)
-            )["mni"],
-        )
-        res.path_map[(t.robot_id, t.interface, "command")] = parent
-        self._input_sub(res, parent, "command", t.robot_id, t.interface, t.rel_path)
+    def _meta(self, parent: str, fields: dict[str, Any], *, force: bool = False) -> None:
+        path = f"{parent}/meta"
+        if not force and self._metadata.get(path) == fields:
+            return
+        result = self.ops.create_cin(path, fields)
+        if not result.ok:
+            raise RuntimeError(f"metadata write failed at {path}: {result.status}")
+        self._metadata[path] = fields
 
-    def _provision_service(self, res: ProvisionResult, ae: str, s: Any) -> None:
-        parent = self._ensure_chain(self._branch_root(ae, s.robot_id, "services"), s.rel_path)
-        req = self.ops.ensure_cnt(parent, "request")
-        response = self.ops.ensure_cnt(parent, "response")
-        res.path_map[(s.robot_id, s.interface, "request")] = req
-        res.path_map[(s.robot_id, s.interface, "response")] = response
-        self._input_sub(res, req, "service", s.robot_id, s.interface, s.rel_path)
+    def _topic_meta(self, t: Any, direction: str) -> dict[str, Any]:
+        info = self.rc.graph.get("topic_info", {}).get(t.interface, {})
+        pubs = info.get("publishers", [])
+        qos = t.qos_for("observe" if direction == "d1" else "command")
+        policies = dict(reliability=qos.reliability, durability=qos.durability, depth=qos.depth)
+        if direction == "d1" and pubs:
+            for key, attr, weak in (
+                ("rlb", "reliability", "BEST_EFFORT"),
+                ("drb", "durability", "VOLATILE"),
+            ):
+                values = {p[key] for p in pubs}
+                policies[attr] = weak if weak in values else sorted(values)[0]
+            depths = [p["depth"] for p in pubs if p.get("depth", 0) > 0]
+            if depths:
+                policies["depth"] = min(depths)
+        return {
+            "messageType": t.msg_type,
+            "qos": policies,
+            "publisherCount": len(pubs) if direction == "d1" else 1,
+            "subscriberCount": info.get("subscriberCount", 0),
+            "entityStatus": "AVAILABLE",
+        }
 
-    def _provision_action(self, res: ProvisionResult, ae: str, a: Any) -> None:
-        parent = self._ensure_chain(self._branch_root(ae, a.robot_id, "actions"), a.rel_path)
-        goal = self.ops.ensure_cnt(parent, "goal")
-        feedback = self.ops.ensure_cnt(parent, "feedback")
-        result = self.ops.ensure_cnt(parent, "result")
-        cancel = self.ops.ensure_cnt(parent, "cancel")
-        action_status = self.ops.ensure_cnt(parent, "actionStatus")
-        for view, path in (
-            ("goal", goal),
-            ("feedback", feedback),
-            ("result", result),
-            ("cancel", cancel),
-            ("actionStatus", action_status),
-        ):
-            res.path_map[(a.robot_id, a.interface, view)] = path
-        self._input_sub(res, goal, "action_goal", a.robot_id, a.interface, a.rel_path)
-        self._input_sub(res, cancel, "cancel", a.robot_id, a.interface, a.rel_path)
+    def _topic(self, res: ProvisionResult, ae: str, t: Any, direction: str) -> None:
+        parent = self._ensure_chain(f"{ae}/{direction}/topics", t.rel_path)
+        self.ops.ensure_cnt(parent, "meta")
+        self._meta(parent, self._topic_meta(t, direction), force=True)
+        qos = t.qos_for("observe" if direction == "d1" else "command")
+        attrs = container_attrs(qos, self.rc.policy.get("history_keep_all_limit", 1000))
+        data = self.ops.ensure_cnt(parent, "data", mni=attrs["mni"])
+        if direction == "d1":
+            for view in VIEWS_BY_REPRESENTATION[t.representation]:
+                res.path_map[(t.robot_id, t.interface, view)] = data
+        else:
+            res.path_map[(t.robot_id, t.interface, "command")] = data
+            self._input_sub(res, data, "command", t.robot_id, t.interface, t.rel_path)
 
-    # ------------------------------------------------------------------
-
-    def mark_availability(self, rel_branch: str, available: bool, last_seen: str) -> None:
-        """가용성 lbl만 갱신한다 — 리소스는 보존."""
-        path = f"{self._ae_root()}/{rel_branch}"
-        try:
-            self.ops.update_lbl(
-                path,
-                [f"ipe:available={'true' if available else 'false'}", f"ipe:lastSeen={last_seen}"],
+    def _operation(
+        self, res: ProvisionResult, ae: str, spec: Any, branch: str, direction: str = "d1"
+    ) -> None:
+        parent = self._ensure_chain(f"{ae}/{direction}/{branch}", spec.rel_path)
+        if branch == "services":
+            typ = spec.srv_type
+            fields = dict(
+                serviceType=typ, requestType=typ + "_Request", responseType=typ + "_Response"
             )
-        except Exception as e:
-            log.warning("availability label update failed for %s: %s", path, e)
+            channels = SERVICE_CHANNELS
+            inputs = {"request": "service"}
+        else:
+            typ = spec.action_type
+            fields = dict(
+                actionType=typ,
+                goalType=typ + "_Goal",
+                feedbackType=typ + "_Feedback",
+                resultType=typ + "_Result",
+            )
+            channels = ACTION_CHANNELS
+            inputs = {"goal": "action_goal", "cancel": "cancel"}
+        self.ops.ensure_cnt(parent, "meta")
+        self._meta(parent, {**fields, "entityStatus": "AVAILABLE"}, force=True)
+        for view, name in channels.items():
+            path = self.ops.ensure_cnt(parent, name)
+            res.path_map[(spec.robot_id, spec.interface, view)] = path
+            if view in inputs:
+                self._input_sub(
+                    res, path, inputs[view], spec.robot_id, spec.interface, spec.rel_path
+                )
+
+    def refresh_topics(self, graph: dict[str, Any]) -> None:
+        self.rc.graph = graph
+        for t in self.rc.topics:
+            if t.interface not in graph.get("topic_info", {}):
+                continue
+            for direction, role in (("d1", "observe"), ("d2", "command")):
+                if t.direction in (role, "both") and (direction == "d1" or t.access_enabled):
+                    parent = f"{self._ae_root()}/{direction}/topics/{t.rel_path}"
+                    self._meta(parent, self._topic_meta(t, direction))
 
     def remove_interface(self, kind: str, spec: Any) -> list[str]:
-        """활성 generation에서 빠진 interface subtree를 제거한다.
-
-        호출자는 새 generation을 먼저 활성화해야 한다(make-before-break).
-        """
-        ae = self._ae_root()
-        branches: list[str]
+        """Preserve history and nested entities sharing this namespace (§9.2.3.2)."""
+        branches = []
         if kind == "topic":
-            branches = []
             if spec.direction in ("observe", "both"):
-                branches.append("topics/observe")
-            if spec.direction in ("command", "both"):
-                branches.append("topics/command")
-        elif kind == "service":
-            branches = ["services"]
-        elif kind == "action":
-            branches = ["actions"]
+                branches.append("d1/topics")
+            if spec.direction in ("command", "both") and spec.access_enabled:
+                branches.append("d2/topics")
         else:
-            raise ValueError(f"unknown interface kind: {kind}")
-
-        removed: list[str] = []
+            branches.append(f"d1/{kind}s")
+        marked = []
         for branch in branches:
-            path = f"{self._branch_root(ae, spec.robot_id, branch)}/{spec.rel_path}"
-            response = self.ops.delete_resource(path)
-            if response.ok or response.status == 404:
-                removed.append(path)
-            else:
-                log.warning(
-                    "resource removal failed for %s: status=%s rsc=%s",
-                    path,
-                    response.status,
-                    response.rsc,
-                )
-        return removed
+            parent = f"{self._ae_root()}/{branch}/{spec.rel_path}"
+            fields = self._metadata[f"{parent}/meta"]
+            self._meta(parent, {**fields, "entityStatus": "UNAVAILABLE"})
+            marked.append(parent)
+        return marked
