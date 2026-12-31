@@ -25,6 +25,10 @@ class RMWSelectionError(RuntimeError):
     """Report a safe automatic-selection failure."""
 
 
+class NoRemoteEndpoints(RMWSelectionError):
+    """At least one RMW probe succeeded, but no remote GIDs were observed."""
+
+
 @dataclass(frozen=True)
 class RMWSelection:
     implementation: str
@@ -108,7 +112,8 @@ def select_rmw(
         target = f" in namespace {robot_namespace!r}" if robot_namespace else ""
         detail = "; ".join(probe_errors)
         suffix = f" Probe errors: {detail}" if detail else ""
-        raise RMWSelectionError(
+        error = NoRemoteEndpoints if available_candidates else RMWSelectionError
+        raise error(
             f"No ROS 2 endpoints were discovered{target} on domain {domain_id}; "
             f"start the robot or set discovery.rmw_implementation in config.py.{suffix}"
         )

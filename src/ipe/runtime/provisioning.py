@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -73,6 +74,9 @@ class Provisioner:
         self.protocol = protocol
         self._lock = threading.Lock()
         self._metadata: dict[str, dict[str, Any]] = {}
+        self._available_types: dict[str, set[tuple[str, str]]] = {}
+        self._startup = True
+        self._mapped: set[str] = set()
 
     # ------------------------------------------------------------------
 
@@ -128,6 +132,9 @@ class Provisioner:
         res = ProvisionResult(ok=True)
         rc = self.rc
         ae = self._ae_root()
+        index_key = f"tr79:metadata:{ae}"
+        self._mapped = set()
+        self._index_graph(rc.graph)
         try:
             for name in IPE_ROOT_CNTS:
                 self.ops.ensure_cnt(ae, name)
@@ -176,6 +183,23 @@ class Provisioner:
                 self._operation(res, ae, server, server.branch, "d2")
             except Exception as e:
                 res.errors.append(f"D2 {server.interface}: {e}")
+        if not res.errors:
+            # Only retire old resources on initial reconciliation. During a
+            # live plan change, the binding manager owns removal after activation.
+            previous = self.state.get_kv(index_key, [])
+            prior = set(previous) if isinstance(previous, list) else set()
+            if self._startup:
+                for path in prior - self._mapped:
+                    try:
+                        self._retire(path.removesuffix("/meta"))
+                    except Exception as exc:
+                        res.errors.append(f"metadata recovery {path}: {exc}")
+                if not res.errors:
+                    self._startup = False
+                    prior.clear()
+            if not res.errors:
+                # Keep staged removals recoverable until their SUBs are gone.
+                self.state.set_kv(index_key, sorted(prior | self._mapped))
         if res.errors:
             res.ok = False
             log.warning("provisioning completed with %d error(s)", len(res.errors))
@@ -200,7 +224,7 @@ class Provisioner:
         rel_path: str,
         net: list[int] | None = None,
     ) -> None:
-        path_key = f"{kind}/{robot_id}/{rel_path}"
+        path_key = f"tr79/{kind}/{robot_id}/{rel_path}"
         # mqtt: 모든 SUB가 단일 POA URI를 nu로 공유, 경로 구분은 sur (app이 별칭 등록)
         nu = self.poa_base if self.protocol == "mqtt" else f"{self.poa_base}/notify/{path_key}"
         sub = self.ops.ensure_sub(
@@ -216,14 +240,52 @@ class Provisioner:
             "sub_ri": sub.ri,
         }
 
+    def _latest_meta(self, path: str) -> dict[str, Any] | None:
+        result = self.ops.retrieve(f"{path}/la")
+        if result.status == 404 or result.rsc == 4004:
+            return None
+        if not result.ok:
+            raise RuntimeError(f"cannot read previous metadata at {path}")
+        if not isinstance(result.body, dict):
+            return None
+        content = result.body.get("m2m:cin", {}).get("con")
+        if isinstance(content, str):
+            content = json.loads(content)
+        return content if isinstance(content, dict) else None
+
     def _meta(self, parent: str, fields: dict[str, Any], *, force: bool = False) -> None:
         path = f"{parent}/meta"
+        if force:
+            self._mapped.add(path)
+        if fields["entityStatus"] == "UNAVAILABLE":
+            previous = self._metadata.get(path) or self._latest_meta(path)
+            if previous:
+                fields = {**previous, "entityStatus": "UNAVAILABLE"}
         if not force and self._metadata.get(path) == fields:
             return
         result = self.ops.create_cin(path, fields)
         if not result.ok:
             raise RuntimeError(f"metadata write failed at {path}: {result.status}")
         self._metadata[path] = fields
+
+    def _index_graph(self, graph: dict[str, Any]) -> None:
+        # Rebuild even for in-place graph changes. A name may advertise more
+        # than one type and may occur on more than one remote node.
+        self._available_types = {
+            branch: {(name, typ) for name, types in graph[branch] for typ in types}
+            for branch in ENTITY_CNTS
+            if branch in graph
+        }
+
+    def _available(self, branch: str, interface: str, direction: str, ros_type: str) -> bool:
+        if direction == "d2" or branch not in self.rc.graph:
+            return True
+        if (
+            branch == "topics"
+            and self.rc.graph.get("topic_directions", {}).get(interface) == "command"
+        ):
+            return False
+        return (interface, ros_type) in self._available_types[branch]
 
     def _topic_meta(self, t: Any, direction: str) -> dict[str, Any]:
         info = self.rc.graph.get("topic_info", {}).get(t.interface, {})
@@ -245,7 +307,9 @@ class Provisioner:
             "qos": policies,
             "publisherCount": len(pubs) if direction == "d1" else 1,
             "subscriberCount": info.get("subscriberCount", 0),
-            "entityStatus": "AVAILABLE",
+            "entityStatus": "AVAILABLE"
+            if self._available("topics", t.interface, direction, t.msg_type)
+            else "UNAVAILABLE",
         }
 
     def _topic(self, res: ProvisionResult, ae: str, t: Any, direction: str) -> None:
@@ -284,7 +348,12 @@ class Provisioner:
             channels = ACTION_CHANNELS
             inputs = {"goal": "action_goal", "cancel": "cancel"}
         self.ops.ensure_cnt(parent, "meta")
-        self._meta(parent, {**fields, "entityStatus": "AVAILABLE"}, force=True)
+        status = (
+            "AVAILABLE"
+            if self._available(branch, spec.interface, direction, typ)
+            else "UNAVAILABLE"
+        )
+        self._meta(parent, {**fields, "entityStatus": status}, force=True)
         for view, name in channels.items():
             path = self.ops.ensure_cnt(parent, name)
             if direction == "d2":
@@ -300,15 +369,57 @@ class Provisioner:
                     res, path, inputs[view], spec.robot_id, spec.interface, spec.rel_path
                 )
 
-    def refresh_topics(self, graph: dict[str, Any]) -> None:
+    def refresh_metadata(self, graph: dict[str, Any]) -> None:
         self.rc.graph = graph
+        self._index_graph(graph)
         for t in self.rc.topics:
-            if t.interface not in graph.get("topic_info", {}):
+            if not t.msg_type:
                 continue
             for direction, role in (("d1", "observe"), ("d2", "command")):
                 if t.direction in (role, "both") and (direction == "d1" or t.access_enabled):
                     parent = f"{self._ae_root()}/{direction}/topics/{t.rel_path}"
                     self._meta(parent, self._topic_meta(t, direction))
+
+        for branch, specs in (("services", self.rc.services), ("actions", self.rc.actions)):
+            for spec in specs:
+                parent = f"{self._ae_root()}/d1/{branch}/{spec.rel_path}"
+                previous = self._metadata.get(parent + "/meta")
+                if previous and spec.access_enabled:
+                    status = (
+                        "AVAILABLE"
+                        if self._available(
+                            branch,
+                            spec.interface,
+                            "d1",
+                            previous["serviceType" if branch == "services" else "actionType"],
+                        )
+                        else "UNAVAILABLE"
+                    )
+                    self._meta(parent, {**previous, "entityStatus": status})
+
+    def _retire(self, parent: str) -> None:
+        """TR-0079 Fig. 10.5-1: retain history, delete only our input SUBs."""
+        root = self._ae_root() + "/"
+        if not parent.startswith(root):
+            raise ValueError("metadata path outside this AE")
+        direction, branch, _ = parent.removeprefix(root).split("/", 2)
+        path = parent + "/meta"
+        fields = self._metadata.get(path) or self._latest_meta(path)
+        if fields and fields.get("entityStatus") != "UNAVAILABLE":
+            self._metadata[path] = fields
+            self._meta(parent, {**fields, "entityStatus": "UNAVAILABLE"})
+        channels = {
+            ("d1", "services"): ("req",),
+            ("d1", "actions"): ("greq", "creq"),
+            ("d2", "topics"): ("data",),
+            ("d2", "services"): ("res",),
+            ("d2", "actions"): ("gres", "fbck", "cres", "rslt"),
+        }
+        for channel in channels.get((direction, branch), ()):
+            sub = f"{parent}/{channel}/ipeSub"
+            result = self.ops.delete_resource(sub)
+            if not result.ok and result.status != 404 and result.rsc != 4004:
+                raise RuntimeError(f"cannot retire subscription {sub}: {result.status}")
 
     def remove_interface(self, kind: str, spec: Any) -> list[str]:
         """Preserve history and nested entities sharing this namespace (§9.2.3.2)."""
@@ -323,7 +434,10 @@ class Provisioner:
         marked = []
         for branch in branches:
             parent = f"{self._ae_root()}/{branch}/{spec.rel_path}"
-            fields = self._metadata[f"{parent}/meta"]
-            self._meta(parent, {**fields, "entityStatus": "UNAVAILABLE"})
+            self._retire(parent)
             marked.append(parent)
+        index_key = f"tr79:metadata:{self._ae_root()}"
+        prior = self.state.get_kv(index_key, [])
+        if isinstance(prior, list):
+            self.state.set_kv(index_key, sorted(set(prior) - {p + "/meta" for p in marked}))
         return marked

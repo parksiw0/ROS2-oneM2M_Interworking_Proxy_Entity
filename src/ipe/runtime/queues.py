@@ -8,6 +8,7 @@ OutboundQueue는 클래스별 정책: TERMINAL은 드롭 금지(포화 시 False
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import OrderedDict, deque
@@ -25,7 +26,7 @@ from ipe.runtime.scheduling import ReadyIndex
 
 
 class ProvisioningQueue:
-    """Keep one pending job per kind; newer graph snapshots replace older ones."""
+    """Coalesce maintenance jobs but retain successive graph changes in order."""
 
     KINDS = frozenset(
         {"recover", "reconcile", "catchup", "reconcile_discovery", "remove_interfaces", "cleanup"}
@@ -34,12 +35,19 @@ class ProvisioningQueue:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._pending: OrderedDict[str, Any] = OrderedDict()
+        self._graphs: deque[Any] = deque(maxlen=64)
 
     def put(self, item: tuple[str, Any]) -> None:
         job, arg = item
         if job not in self.KINDS:
             raise ValueError(f"unknown provisioning job: {job!r}")
         with self._condition:
+            if job == "reconcile_discovery":
+                if len(self._graphs) == self._graphs.maxlen:
+                    logging.getLogger(__name__).warning("graph backlog full, merging latest change")
+                    self._graphs.pop()
+                self._graphs.append(arg)
+                arg = None
             if job == "remove_interfaces":
                 merged = dict(self._pending.get(job, []))
                 merged.update(arg)
@@ -51,11 +59,16 @@ class ProvisioningQueue:
         with self._condition:
             if not self._condition.wait_for(lambda: bool(self._pending), timeout):
                 raise Empty
-            return self._pending.popitem(last=False)
+            job, arg = self._pending.popitem(last=False)
+            if job == "reconcile_discovery":
+                arg = self._graphs.popleft()
+                if self._graphs:
+                    self._pending[job] = None
+            return job, arg
 
     def qsize(self) -> int:
         with self._condition:
-            return len(self._pending)
+            return len(self._pending) + max(0, len(self._graphs) - 1)
 
 
 class InboundQueue:

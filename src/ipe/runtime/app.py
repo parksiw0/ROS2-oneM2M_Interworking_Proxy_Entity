@@ -130,13 +130,20 @@ class IPEApp:
             self.prov_client.start()
             self.lifecycle.set(IPEState.PREPARING, IPEPhase.TRANSPORT_READY)
 
-            # S2-S3: application endpoint 없이 DDS Domain에 참여하고 graph 수렴을 기다린다.
+            # TR-0079 Fig. 10.1.2-1: establish the AE before graph discovery.
+            self.registry.aei = self.provisioner.ensure_ae_identity()
+            for client in {id(c): c for c in self.worker_clients}.values():
+                client.origin = self.registry.aei
+            self.prov_client.origin = self.registry.aei
+            self.provisioner.check_cse_identity()
+            self.lifecycle.set(IPEState.PREPARING, IPEPhase.AE_REGISTERED)
+
             self._init_ros()
             self.lifecycle.set(IPEState.PREPARING, IPEPhase.DDS_JOINED)
             disc = rc.discovery
             discovered = await_graph_convergence(
                 self.adapter.snapshot,
-                allow_empty=bool(rc.servers or rc.topics),
+                allow_empty=bool(rc.servers or rc.topics or rc.services or rc.actions),
                 timeout_sec=float(disc.get("graph_settle_timeout_sec", 10)),
                 stable_polls=int(disc.get("graph_stable_polls", 2)),
                 poll_sec=float(disc.get("graph_poll_sec", 0.5)),
@@ -162,13 +169,7 @@ class IPEApp:
                 IPEState.PREPARING, IPEPhase.BINDING_PLAN_RESOLVED, detail=str(counts)
             )
 
-            # S5-S7: AE/CSE identity 뒤에만 robot 리소스와 SUB를 staged 생성한다.
-            self.registry.aei = self.provisioner.ensure_ae_identity()
-            for client in {id(c): c for c in self.worker_clients}.values():
-                client.origin = self.registry.aei
-            self.prov_client.origin = self.registry.aei
-            self.provisioner.check_cse_identity()
-            self.lifecycle.set(IPEState.PREPARING, IPEPhase.AE_REGISTERED)
+            # Provision the discovered tree and verify input subscriptions.
             result = self.bindings.provision_staged()
             if not result.ok:
                 self.bindings.finish_staging()
@@ -218,6 +219,11 @@ class IPEApp:
         self.node.create_timer(0.1, self.status.tick)
         self.node.create_timer(0.05, self._check_timeouts)
         self.node.create_timer(float(rc.logging.get("heartbeat_sec", 30) or 30), self._heartbeat)
+        from ipe.adapter.graph import GraphChanges
+
+        self.graph_changes = GraphChanges(self.node, self.bindings.refresh)
+        self.node.add_waitable(self.graph_changes)
+        # Periodic repair covers DDS discovery lag and failed CSE operations.
         refresh = float(rc.discovery.get("refresh_sec", 0) or 0)
         if refresh > 0:
             self.node.create_timer(refresh, self.bindings.refresh)
@@ -406,6 +412,7 @@ class IPEApp:
 
     def _graceful_shutdown(self) -> int:
         log.info("shutting down")
+        self.node.remove_waitable(self.graph_changes)
         self.server.stop()
         self.bindings.request_stop()
         self.bindings.join()

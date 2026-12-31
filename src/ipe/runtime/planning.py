@@ -630,6 +630,10 @@ def _resolve_topics(rules, discovered, ctx: _Ctx) -> list[TopicSpec]:
         "topics", rules, discovered, ctx, dblock
     ):
         direction = merged.get("direction", "observe")
+        # A newly observed reader cannot change a read-only endpoint into a
+        # command binding. Keep the live D1 subscription across reader churn.
+        if direction == "both" and not _access(merged, ctx.default_confirm)[0]:
+            direction = "observe"
         representation = merged.get("representation", _DISCOVERY_REPRESENTATION)
 
         raw_qos = merged.get("qos")

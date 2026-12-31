@@ -68,13 +68,29 @@ def _normalize_robot_namespaces(cfg: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_interface_type(kind: str, item: dict[str, Any], where: str) -> None:
+    """TR-0079 §6.6.1 requires three-part type names in metadata."""
+    category = {"topics": "msg", "services": "srv", "actions": "action"}[kind]
+    parts = item["type"].split("/")
+    if len(parts) == 2:
+        parts.insert(1, category)
+    if len(parts) != 3 or parts[1] != category or not all(p.isidentifier() for p in parts):
+        raise ConfigError(f"{where} expects package/{category}/Type")
+    item["type"] = "/".join(parts)
+
+
 def _check_semantics(cfg: dict[str, Any]) -> None:
     robots = cfg.get("robots", [])
     ids = [r["id"] for r in robots]
     if len(ids) != len(set(ids)):
         raise ConfigError(f"Duplicate robot id in 'robots': {ids}")
 
+    for kind, where, _, item in _bridge_items(cfg):
+        if "type" in item:
+            _normalize_interface_type(kind, item, where)
     for kind, exposures in cfg.get("d2", {}).items():
+        for item in exposures:
+            _normalize_interface_type(kind, item, f"d2.{kind}")
         names = [entry["name"] for entry in exposures]
         if len(names) != len(set(names)):
             raise ConfigError(f"duplicate d2.{kind} name")

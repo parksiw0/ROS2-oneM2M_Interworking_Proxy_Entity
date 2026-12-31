@@ -282,6 +282,11 @@ class ResourceOps:
             ri=ri,
         )
 
+    @staticmethod
+    def _subscription(response: OneM2MResponse) -> dict[str, Any]:
+        sub = response.body.get("m2m:sub") if isinstance(response.body, dict) else None
+        return sub if isinstance(sub, dict) else {}
+
     def ensure_sub(
         self,
         parent: str,
@@ -392,7 +397,7 @@ class ResourceOps:
         if probe.ok:
             # 검증은 존재가 아니라 속성 일치 — 잔존 SUB의 nu가 다르면 알림이
             # 미등록 라우트로 떨어져 무음 손실된다
-            existing = (probe.body or {}).get("m2m:sub", {}) if isinstance(probe.body, dict) else {}
+            existing = self._subscription(probe)
             expected_enc = body["m2m:sub"]["enc"]
             mismatch = (
                 sorted(existing.get("nu") or []) != sorted(nu)
@@ -426,6 +431,24 @@ class ResourceOps:
                         response=r2,
                         classification=classify(r2),
                     )
+                # Recreating the SUB changes its RI. Never install an MQTT
+                # notification alias for the deleted subscription.
+                probe = r2
+                existing = self._subscription(probe)
+                if not existing.get("ri"):
+                    try:
+                        probe = self.client.get(path)
+                    except (TransportError, OversizeError) as exc:
+                        return SubStatus(
+                            path=path, ok=False, created=True, verified=False,
+                            detail=f"post-recreate read failed: {exc}", classification=classify(exc),
+                        )
+                    existing = self._subscription(probe)
+                    if not probe.ok or not existing.get("ri"):
+                        return SubStatus(
+                            path=path, ok=False, created=True, verified=False,
+                            detail="cannot resolve recreated SUB identity", response=probe,
+                        )
                 created = True
             log.info("%s SUB %s (verified)", "CREATED" if created else "EXISTS ", path)
             sub_ri = existing.get("ri") if isinstance(existing, dict) else None

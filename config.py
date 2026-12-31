@@ -36,7 +36,8 @@ CONFIG = {
         "http_max_payload": 65536,  # 인코딩된 요청 본문 바이트
         "timezone": "UTC",  # 예: Asia/Seoul
         "mqtt": {
-            "host": "127.0.0.1",
+            # 로컬 tinyIoT에서 MQTT_HOST가 127.0.0.1이면 알림용 연결을 분리합니다.
+            "host": "localhost",
             "port": 1883,
             "client_id": "ros2-ipe",
             "qos": 1,

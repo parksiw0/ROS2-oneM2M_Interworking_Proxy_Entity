@@ -888,12 +888,12 @@ class InboundProcessor:
             }
         return None
 
-    def terminate_inflight(self, robot: str, iface: str) -> None:
+    def terminate_inflight(self, robot: str, iface: str, kind: str) -> None:
         """소멸 확정된 인터페이스의 비종결 트랜잭션을 종결한다 — 무음 대기 금지."""
         now = time.time()
         for corr in list(self._inflight.get((robot, iface), set())):
             tx = self.state.get_transaction(corr)
-            if tx is None:
+            if tx is None or tx["kind"] != kind:
                 continue
             if tx["kind"] == "action" and not self.act_tx.is_terminal(tx["state"]):
                 self.act_tx.set_state(corr, "serverUnavailable", now)

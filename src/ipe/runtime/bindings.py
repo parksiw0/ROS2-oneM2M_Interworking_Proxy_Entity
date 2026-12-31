@@ -82,6 +82,7 @@ class PendingBindingPlan:
     additions: list[tuple[PlanKey, Any]]
     removals: list[tuple[PlanKey, Any]]
     base_generation: int | None = None
+    activated: threading.Event = field(default_factory=threading.Event)
 
 
 def type_support_requirement(
@@ -307,11 +308,14 @@ class BindingManager:
             routes[path_key] = Route(r["kind"], r["robot_id"], r["interface"], dict(r))
             catchup_inputs[path_key] = r["input_cnt_path"]
             if self.registry.rc.cse.protocol == "mqtt":
-                # MQTT NOTIFY는 sur(SUB 구조 경로)로 라우팅
-                cnt = r["input_cnt_path"].rstrip("/")
-                aliases[(cnt + "/ipeSub").lstrip("/")] = path_key
-                if r.get("sub_ri"):
-                    aliases[r["sub_ri"]] = path_key
+                # MQTT has a shared notification topic. Accept a structured
+                # path or RI, scoped to the configured CSE for SP-relative sur.
+                cse_id = self.registry.rc.cse.cse_id.strip("/")
+                for ref in (r["input_cnt_path"].rstrip("/") + "/ipeSub", r.get("sub_ri")):
+                    if ref:
+                        relative = ref.lstrip("/")
+                        aliases[relative] = path_key
+                        aliases[f"{cse_id}/{relative}"] = path_key
         self.registry.routes.replace(routes, aliases)
         volatile = set()
         for path_key, route in routes.items():
@@ -363,6 +367,8 @@ class BindingManager:
             except Exception:
                 self.finish_staging()
                 raise
+            finally:
+                spec.activated.set()
             return
         if ev.kind == "_bind_service" and isinstance(spec, ServiceSpec):
             if spec.access_enabled and self.adapter.bind_service(spec):
@@ -435,7 +441,8 @@ class BindingManager:
         self.provisioner.rc = pending.rc
         for key, spec in pending.removals:
             self._unbind_plan_spec(key, spec)
-            self.inbound.terminate_inflight(spec.robot_id, spec.interface)
+            if key[0] != "topic":
+                self.inbound.terminate_inflight(spec.robot_id, spec.interface, key[0])
 
         self.absorb_provision(pending.provision)
         self.lifecycle.set(
@@ -562,8 +569,12 @@ class BindingManager:
         )
 
     def _remove_interfaces(self, items: list[tuple[Any, Any]]) -> None:
-        """CSE subtree 제거 실패를 다음 Graph 주기까지 보존한다."""
+        """Retry failed UNAVAILABLE records on the next graph refresh."""
+        active = binding_map(self.registry.rc)
         for key, spec in items:
+            if any(k[0] == key[0] and k[2] == key[2] for k in active):
+                self._resource_removal_pending.pop(key, None)
+                continue
             try:
                 removed = self.provisioner.remove_interface(key[0], spec)
             except Exception as e:
@@ -606,17 +617,27 @@ class BindingManager:
             else:
                 removals.append((key, spec))
 
-        # 같은 이름의 type/direction 변동은 기존 endpoint를 유지한 채 defer한다.
-        # endpoint가 완전히 사라진 뒤 재등장하면 일반 remove/add 세대로 처리된다.
+        # Retire a changed binding before creating its replacement on the
+        # next graph snapshot. Never decode new data with the previous type.
         for key in active.keys() & desired.keys():
             if active[key] != desired[key]:
-                log.warning("binding change deferred until endpoint rejoin: %s", key)
-                set_spec(new_rc, key, active[key])
-                desired[key] = active[key]
+                old = active[key]
+                updated = desired[key]
+                if (
+                    key[0] == "topic"
+                    and old.direction == updated.direction
+                    and old.msg_type == updated.msg_type
+                ):
+                    set_spec(new_rc, key, old)
+                    continue
+                group = getattr(new_rc, key[0] + "s")
+                group.remove(updated)
+                del desired[key]
+                removals.append((key, old))
 
         additions = [(key, spec) for key, spec in desired.items() if key not in active]
         if not additions and not removals:
-            self.provisioner.refresh_topics(snap)
+            self.provisioner.refresh_metadata(snap)
             return
 
         previous = self.provisioner.rc
@@ -652,6 +673,11 @@ class BindingManager:
             log.error("control lane full: staged binding plan was not activated")
             return
 
+        # A second snapshot may already be queued. Resolve it against the
+        # newly activated graph, never the generation that it superseded.
+        while not self._stop.is_set() and not pending.activated.wait(0.1):
+            pass
+
     def refresh(self) -> None:
         try:
             changed = self.adapter.rebind_changed()  # offered/requested 재조정 (§8.2)
@@ -664,16 +690,16 @@ class BindingManager:
         self._jobs.put(("reconcile_discovery", snap))
 
     def _churn_track(self, snap: dict[str, Any]) -> None:
-        names = (
-            {n for n, _ in snap.get("topics", [])}
-            | {n for n, _ in snap.get("services", [])}
-            | {n for n, _ in snap.get("actions", [])}
-        )
+        inventory = {
+            kind: {name for name, _ in snap.get(kind, [])}
+            for kind in ("topics", "services", "actions")
+        }
         grace = int(self.registry.rc.discovery.get("vanish_grace_polls", 2) or 2)
         for key in list(self.registry.specs_by_key.keys()):
             kind, robot, iface = key
             st = self._avail.setdefault(key, {"state": "present", "miss": 0})
-            if iface in names:
+            branch = "topics" if kind in ("observe", "command") else kind + "s"
+            if iface in inventory[branch]:
                 if st["state"] != "present":
                     st.update(state="present", miss=0)
                     self.outbound.emit_event(

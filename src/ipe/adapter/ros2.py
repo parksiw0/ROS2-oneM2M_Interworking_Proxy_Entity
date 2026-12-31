@@ -273,13 +273,22 @@ class GenericROS2Adapter:
             graph_namespaces[0] if len(graph_namespaces) == 1 and not has_root_nodes else None
         )
 
+        # Enumerate remote nodes before applying the configured selection.
+        # A local D2 publisher must never become a D1 source.
+        remote_topics: dict[str, set[str]] = {}
+        for node_name, node_ns in remote_nodes:
+            try:
+                for name, types in self.node.get_publisher_names_and_types_by_node(
+                    node_name, node_ns
+                ):
+                    remote_topics.setdefault(name, set()).update(types)
+            except Exception:
+                continue
         topics: list[tuple[str, list[str]]] = []
         topic_info: dict[str, Any] = {}
         topic_directions: dict[str, str] = {}
         topic_owners: dict[str, list[str]] = {}
         for name, types in self.node.get_topic_names_and_types():
-            if "/_action/" in name:
-                continue
             try:
                 publishers = [x for x in self.node.get_publishers_info_by_topic(name) if remote(x)]
                 subscriptions = [
@@ -304,59 +313,39 @@ class GenericROS2Adapter:
             if not owners and graph_namespace:
                 owners = [graph_namespace]
             topic_owners[name] = owners
-            topics.append((name, list(types)))
+            topics.append((name, sorted(remote_topics.get(name) or types)))
 
-        services = self.node.get_service_names_and_types()
-        try:
-            own_services = {
-                name
-                for name, _types in self.node.get_service_names_and_types_by_node(own_name, own_ns)
-            }
-        except Exception:
-            own_services = set()
-        # 같은 이름을 원격 node도 제공하는 드문 경우를 보존한다.
-        remote_services: set[str] = set()
+        # Only server endpoints establish an operation type. The global graph
+        # also lists clients, including an IPE client still using a former type.
         service_owners: dict[str, set[str]] = {}
-        try:
-            for node_name, node_ns in remote_nodes:
-                try:
-                    for name, _types in self.node.get_service_names_and_types_by_node(
-                        node_name, node_ns
-                    ):
-                        remote_services.add(name)
-                        service_owners.setdefault(name, set()).add(node_ns)
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        if hasattr(self.node, "get_service_names_and_types_by_node"):
-            # The graph-wide list also includes clients. Our own client must
-            # not keep a disappeared remote server in the discovery plan.
-            services = [(name, types) for name, types in services if name in remote_services]
-        else:
-            services = [(name, types) for name, types in services if name not in own_services]
-        try:
-            actions = get_action_names_and_types(self.node)
-        except Exception:
-            actions = []
         action_owners: dict[str, set[str]] = {}
-        if get_action_server_names_and_types_by_node is not None:
-            remote_actions: set[str] = set()
+        remote_services: dict[str, set[str]] = {}
+        remote_actions: dict[str, set[str]] = {}
+        for node_name, node_ns in remote_nodes:
             try:
-                for node_name, node_ns in remote_nodes:
-                    try:
-                        for name, _types in get_action_server_names_and_types_by_node(
-                            self.node, node_name, node_ns
-                        ):
-                            remote_actions.add(name)
-                            action_owners.setdefault(name, set()).add(node_ns)
-                    except Exception:
-                        continue
-                actions = [(name, types) for name, types in actions if name in remote_actions]
+                for name, types in self.node.get_service_names_and_types_by_node(
+                    node_name, node_ns
+                ):
+                    remote_services.setdefault(name, set()).update(types)
+                    service_owners.setdefault(name, set()).add(node_ns)
             except Exception:
-                pass
-        # 액션 내부 엔티티(/_action/)는 service에서도 숨긴다.
-        services = [(n, t) for n, t in services if "/_action/" not in n]
+                log.debug("service discovery failed on %s/%s", node_ns, node_name, exc_info=True)
+            if get_action_server_names_and_types_by_node is not None:
+                try:
+                    for name, types in get_action_server_names_and_types_by_node(
+                        self.node, node_name, node_ns
+                    ):
+                        remote_actions.setdefault(name, set()).update(types)
+                        action_owners.setdefault(name, set()).add(node_ns)
+                except Exception:
+                    log.debug("action discovery failed on %s/%s", node_ns, node_name, exc_info=True)
+        services = [(name, sorted(types)) for name, types in sorted(remote_services.items())]
+        actions = (
+            [(name, sorted(types)) for name, types in sorted(remote_actions.items())]
+            if get_action_server_names_and_types_by_node is not None
+            else get_action_names_and_types(self.node)
+        )
+        # Keep hidden entities in discovery. Selection belongs to the mapping plan.
         return {
             "topics": topics,
             "topic_info": topic_info,

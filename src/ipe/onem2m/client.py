@@ -42,7 +42,7 @@ def check_delivery_deadline() -> None:
 class MqttSpec:
     """MQTT 바인딩 설정 (protocol: mqtt). 브로커 접속 + 토픽/QoS/TLS."""
 
-    host: str = "127.0.0.1"
+    host: str = "localhost"
     port: int = 1883
     client_id: str = "ros2-ipe"
     keepalive: int = 60
@@ -328,7 +328,7 @@ CSE_SETTINGS_FIELD = {
             "type": "dict",
             "required": False,
             "schema": {
-                "host": {"type": "string", "default": "127.0.0.1"},
+                "host": {"type": "string", "default": "localhost"},
                 "port": {"type": "integer", "min": 1, "max": 65535, "default": 1883},
                 "client_id": {"type": "string", "default": "ros2-ipe"},
                 "keepalive": {"type": "integer", "min": 1, "default": 60},

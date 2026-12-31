@@ -10,7 +10,13 @@ import time
 from types import SimpleNamespace
 
 import config as settings
-from ipe.adapter.rmw import CYCLONE_DDS_RMW, RMWSelectionError, cyclone_peer_uri, select_rmw
+from ipe.adapter.rmw import (
+    CYCLONE_DDS_RMW,
+    NoRemoteEndpoints,
+    RMWSelectionError,
+    cyclone_peer_uri,
+    select_rmw,
+)
 from ipe.qos.models import QoSSpec
 from ipe.runtime.planning import ResolvedConfig, ResolveError, resolve
 from ipe.runtime.settings import ConfigError, load_config
@@ -135,8 +141,6 @@ def _configure_ros_environment(rc: ResolvedConfig) -> None:
     os.environ["ROS_DOMAIN_ID"] = str(domain_id)
     os.environ.pop("CYCLONEDDS_URI", None)
     os.environ.pop("RMW_IMPLEMENTATION", None)
-    if not implementation and not peer and (rc.servers or rc.topics):
-        return  # Static endpoints can start before any peer joins DDS.
     if not implementation:
         robots = list(rc.robots.values())
         try:
@@ -146,6 +150,13 @@ def _configure_ros_environment(rc: ResolvedConfig) -> None:
                 peer=peer or None,
                 timeout_sec=rc.discovery["graph_settle_timeout_sec"],
             )
+        except NoRemoteEndpoints as exc:
+            # Static bindings can start before any peer joins. If a peer is
+            # present, it must participate in the same selection as dynamic D1.
+            if not peer and (rc.servers or rc.topics or rc.services or rc.actions):
+                log.info("No remote DDS endpoints yet, using the ROS default RMW")
+                return
+            raise ConfigError(str(exc)) from exc
         except RMWSelectionError as exc:
             raise ConfigError(str(exc)) from exc
         implementation = selected.implementation
