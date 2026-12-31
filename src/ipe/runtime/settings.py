@@ -423,6 +423,7 @@ CONFIG_SCHEMA: dict[str, Any] = {
                 "default": ["robot_description", "tf_static"],
             },
             "self_echo_window_sec": {"type": ["integer", "float"], "min": 0, "default": 0.5},
+            "goal_retention_sec": {"type": "integer", "min": 0, "default": 3600},
             "command_ack_timeout_ms": {"type": "integer", "min": 1, "default": 5000},
             "qos_event_coalesce_sec": {"type": ["integer", "float"], "min": 0, "default": 5.0},
         },

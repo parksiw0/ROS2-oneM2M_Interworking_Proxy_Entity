@@ -20,9 +20,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
 from ipe.adapter.messages import TranscodeError, extract_source_ts, from_canonical, parse_message
 from ipe.adapter.qos import build_qos_profile
+from ipe.core.goals import TERMINAL
 from ipe.core.models import ActionSpec, ServiceSpec, TopicIR, TopicSpec
 from ipe.qos import engine as qosmod
 from ipe.qos._shared import duration_ms
@@ -130,9 +132,11 @@ class _ActionState:
     spec: ActionSpec
     client: Any
     action_class: Any
-    handles: dict[str, Any] = field(default_factory=dict)  # 우리 goalId -> goal handle
-    sent: set[str] = field(default_factory=set)  # 전송됐지만 handle 대기 중인 goalId
-    pending_cancel: set[str] = field(default_factory=set)  # handle보다 cancel이 먼저 온 goalId
+    handles: dict[str, Any] = field(default_factory=dict)
+    status_sub: Any = None
+    status_callbacks: dict[str, Callable[[str, int], None]] = field(default_factory=dict)
+    pending_cancel: dict[str, list[Callable[[int], None]]] = field(default_factory=dict)
+    result_retries: dict[str, tuple[float, Callable[[], None]]] = field(default_factory=dict)
 
 
 class GenericROS2Adapter:
@@ -155,6 +159,8 @@ class GenericROS2Adapter:
         self.observes: dict[tuple[str, str], _ObserveState] = {}
         self.commands: dict[tuple[str, str], _CommandState] = {}
         self.services: dict[tuple[str, str], dict[str, Any]] = {}
+        # §10.3.1: match each asynchronous ROS handle to its AE request.
+        self._service_requests: dict[Any, tuple[str, Any]] = {}
         self.actions: dict[tuple[str, str], _ActionState] = {}
         self._reentrant = None
         self._qos_event_last: dict[tuple[str, ...], float] = {}
@@ -285,8 +291,7 @@ class GenericROS2Adapter:
                 continue
             topic_info[name] = {
                 "publishers": [
-                    {**endpoint_to_peer(x, "pub"), "depth": x.qos_profile.depth}
-                    for x in publishers
+                    {**endpoint_to_peer(x, "pub"), "depth": x.qos_profile.depth} for x in publishers
                 ],
                 "subscriberCount": len(subscriptions),
             }
@@ -956,7 +961,20 @@ class GenericROS2Adapter:
     def unbind_service(self, key: tuple[str, str]) -> None:
         entry = self.services.pop(key, None)
         if entry is not None:
+            for future, (_, client) in list(self._service_requests.items()):
+                if client is entry["client"]:
+                    self._service_requests.pop(future)
+                    future.cancel()
             self.node.destroy_client(entry["client"])
+
+    def forget_service_request(self, request_id: str) -> None:
+        """Release the local future after timeout without inferring server outcome."""
+        for future, (rid, client) in list(self._service_requests.items()):
+            if rid == request_id:
+                self._service_requests.pop(future)
+                client.remove_pending_request(future)
+                future.cancel()
+                break
 
     def server_available(self, kind: str, key: tuple[str, str]) -> bool:
         if kind == "service":
@@ -971,6 +989,7 @@ class GenericROS2Adapter:
         self,
         spec: ServiceSpec,
         canonical_request: dict[str, Any],
+        request_id: str,
         done_cb: Callable[[dict[str, Any] | None, str | None], None],
     ) -> bool:
         """done_cb(canonical_response, error)는 executor Task로 실행된다."""
@@ -984,14 +1003,23 @@ class GenericROS2Adapter:
         from rosidl_runtime_py.set_message import set_message_fields
 
         set_message_fields(req, fields)
-        fut = entry["client"].call_async(req)
+        try:
+            fut = entry["client"].call_async(req)
+        except Exception as exc:
+            done_cb(None, str(exc))
+            return True
+
+        self._service_requests[fut] = (request_id, entry["client"])
 
         def _done(f: Any) -> None:
+            if self._service_requests.pop(f, None) is None:
+                return
             try:
-                resp = f.result()
-                done_cb(parse_message(resp), None)
-            except Exception as e:  # done 콜백은 절대 raise 금지 — 에러로 종료 전달
-                done_cb(None, str(e))
+                data = parse_message(f.result())
+            except Exception as exc:
+                done_cb(None, str(exc))
+                return
+            done_cb(data, None)
 
         fut.add_done_callback(_done)
         return True
@@ -1015,124 +1043,198 @@ class GenericROS2Adapter:
         for chan, q in (spec.qos or {}).items():
             kwargs[_ACTION_CHAN_KWARG[chan]] = build_qos_profile(q)
         client = ActionClient(self.node, action_class, spec.interface, **kwargs)
-        self.actions[key] = _ActionState(spec=spec, client=client, action_class=action_class)
+        from action_msgs.msg import GoalStatusArray
+        from rclpy.qos import qos_profile_action_status_default
+
+        st = _ActionState(spec=spec, client=client, action_class=action_class)
+
+        def status_changed(msg: Any) -> None:
+            for item in msg.status_list:
+                gid = str(UUID(bytes=bytes(item.goal_info.goal_id.uuid)))
+                cb = st.status_callbacks.get(gid)
+                if cb:
+                    cb(gid, int(item.status))
+
+        st.status_sub = self.node.create_subscription(
+            GoalStatusArray,
+            f"{spec.interface}/_action/status",
+            status_changed,
+            kwargs.get("status_sub_qos_profile", qos_profile_action_status_default),
+        )
+        self.actions[key] = st
         return True
 
     def unbind_action(self, key: tuple[str, str]) -> None:
-        state = self.actions.pop(key, None)
-        if state is not None:
-            state.client.destroy()
+        st = self.actions.pop(key, None)
+        if st is not None:
+            st.result_retries.clear()
+            st.handles.clear()
+            self.node.destroy_subscription(st.status_sub)
+            st.client.destroy()
+            for callbacks in st.pending_cancel.values():
+                for cb in callbacks:
+                    cb(1)
 
     def send_goal(
         self,
         spec: ActionSpec,
         goal_id: str,
         canonical_goal: dict[str, Any],
-        on_goal_response: Callable[[str, bool], None],
+        on_goal_response: Callable[[str, bool, dict[str, int]], None],
         on_feedback: Callable[[str, dict[str, Any]], None],
-        on_result: Callable[[str, int, dict[str, Any]], None],
+        on_result: Callable[[str, int, dict[str, Any] | None], None],
+        on_status: Callable[[str, int], None],
     ) -> bool:
-        key = (spec.robot_id, spec.interface)
-        st = self.actions.get(key)
+        from rosidl_runtime_py.set_message import set_message_fields
+        from unique_identifier_msgs.msg import UUID as RosUUID
+
+        st = self.actions.get((spec.robot_id, spec.interface))
         if st is None:
             return False
         goal = st.action_class.Goal()
-        fields = from_canonical(canonical_goal, st.action_class.Goal)
-        from rosidl_runtime_py.set_message import set_message_fields
+        set_message_fields(goal, from_canonical(canonical_goal, st.action_class.Goal))
+        uid = UUID(goal_id)
 
-        set_message_fields(goal, fields)
+        def feedback(msg: Any) -> None:
+            on_feedback(goal_id, parse_message(msg.feedback))
 
-        def _feedback(fb_msg: Any) -> None:
-            try:
-                on_feedback(goal_id, parse_message(fb_msg.feedback))
-            except Exception as e:
-                self._event(
-                    "actionStatus",
-                    "error",
-                    {"event": "feedbackError", "goalId": goal_id, "error": str(e)},
-                )
+        # A failed GetResult is not a terminal observation. Retain the ROS
+        # handle, feedback and status callbacks while the server can still run.
+        attempts = 0
+        terminal_seen = False
+        waiting_for_terminal = False
 
-        st.sent.add(goal_id)
-        fut = st.client.send_goal_async(goal, feedback_callback=_feedback)
+        def cleanup() -> None:
+            st.handles.pop(goal_id, None)
+            st.status_callbacks.pop(str(uid), None)
+            st.result_retries.pop(goal_id, None)
 
-        def _goal_response(f: Any) -> None:
-            try:
-                handle = f.result()
-            except Exception as e:
-                st.sent.discard(goal_id)
-                on_goal_response(goal_id, False)
-                self._event(
-                    "actionStatus",
-                    "error",
-                    {"event": "goalSendFailed", "goalId": goal_id, "error": str(e)},
-                )
+        def retry_result() -> None:
+            nonlocal attempts, waiting_for_terminal
+            if goal_id not in st.handles:
                 return
-            st.sent.discard(goal_id)
-            if not handle.accepted:
-                on_goal_response(goal_id, False)
+            if attempts == 0:
+                self._event("actionStatus", "warning", {"event": "resultRetry", "goalID": goal_id})
+            if attempts < 3:
+                delay = 0.25 * 2**attempts
+                attempts += 1
+                st.result_retries[goal_id] = (time.monotonic() + delay, request_result)
+            elif terminal_seen:
+                cleanup()
+                on_result(goal_id, 0, None)
+            else:
+                # No more polling. Make one final read on a real terminal status.
+                waiting_for_terminal = True
+
+        def observed_status(_: str, value: int) -> None:
+            nonlocal terminal_seen, waiting_for_terminal
+            on_status(goal_id, value)
+            if value in TERMINAL:
+                terminal_seen = True
+                if waiting_for_terminal:
+                    waiting_for_terminal = False
+                    request_result()
+
+        def result_ready(future: Any) -> None:
+            if goal_id not in st.handles:
+                return
+            try:
+                response = future.result()
+                status = int(response.status)
+            except Exception:
+                log.exception("failed to retrieve action result %s", goal_id)
+                retry_result()
+                return
+            if status not in TERMINAL:
+                retry_result()
+                return
+            try:
+                data = parse_message(response.result)
+            except Exception:
+                log.exception("failed to decode action result %s", goal_id)
+                observed_status(goal_id, status)
+                retry_result()
+                return
+            cleanup()
+            on_result(goal_id, status, data)
+
+        def request_result() -> None:
+            handle = st.handles.get(goal_id)
+            if handle is None:
+                return
+            try:
+                handle.get_result_async().add_done_callback(result_ready)
+            except Exception:
+                log.exception("failed to request action result %s", goal_id)
+                retry_result()
+
+        def acknowledged(future: Any) -> None:
+            if self.actions.get((spec.robot_id, spec.interface)) is not st:
+                return
+            try:
+                handle = future.result()
+                accepted = bool(handle.accepted)
+                stamp = {"sec": handle.stamp.sec, "nanosec": handle.stamp.nanosec}
+            except Exception:
+                log.exception("failed to send goal %s", goal_id)
+                accepted, stamp = False, {"sec": 0, "nanosec": 0}
+            on_goal_response(goal_id, accepted, stamp)
+            pending = st.pending_cancel.pop(goal_id, [])
+            if not accepted:
+                cleanup()
+                for cb in pending:
+                    cb(2)
                 return
             st.handles[goal_id] = handle
-            on_goal_response(goal_id, True)
-            # pending-cancel 보류: handle보다 cancel이 먼저 도착한 경우
-            if goal_id in st.pending_cancel:
-                st.pending_cancel.discard(goal_id)
-                self._do_cancel(st, goal_id)
-            rf = handle.get_result_async()
+            for cb in pending:
+                self._do_cancel(handle, cb)
+            request_result()
 
-            def _result(rf2: Any) -> None:
-                try:
-                    wrapped = rf2.result()
-                    st.handles.pop(goal_id, None)
-                    on_result(goal_id, int(wrapped.status), parse_message(wrapped.result))
-                except Exception as e:
-                    st.handles.pop(goal_id, None)
-                    on_result(goal_id, 0, {"error": str(e)})
-
-            rf.add_done_callback(_result)
-
-        fut.add_done_callback(_goal_response)
+        future = st.client.send_goal_async(
+            goal, feedback_callback=feedback, goal_uuid=RosUUID(uuid=list(uid.bytes))
+        )
+        st.status_callbacks[str(uid)] = observed_status
+        st.pending_cancel[goal_id] = []
+        future.add_done_callback(acknowledged)
         return True
 
-    def cancel_goal(self, spec: ActionSpec, goal_id: str) -> str:
-        """'sent' | 'pending' | 'unknown' 중 하나를 반환."""
-        key = (spec.robot_id, spec.interface)
-        st = self.actions.get(key)
-        if st is None:
-            return "unknown"
-        if goal_id in st.handles:
-            self._do_cancel(st, goal_id)
-            return "sent"
-        if goal_id in st.sent:
-            st.pending_cancel.add(goal_id)
-            return "pending"
-        return "unknown"
+    def cancel_goal(self, spec: ActionSpec, goal_id: str, done: Callable[[int], None]) -> None:
+        st = self.actions.get((spec.robot_id, spec.interface))
+        if st and goal_id in st.handles:
+            self._do_cancel(st.handles[goal_id], done)
+        elif st and goal_id in st.pending_cancel:
+            st.pending_cancel[goal_id].append(done)
+        else:
+            done(2)
 
-    def _do_cancel(self, st: _ActionState, goal_id: str) -> None:
-        handle = st.handles.get(goal_id)
-        if handle is None:
-            return
-        cf = handle.cancel_goal_async()
-
-        def _cancel_done(f: Any) -> None:
+    @staticmethod
+    def _do_cancel(handle: Any, done: Callable[[int], None]) -> None:
+        def completed(future: Any) -> None:
             try:
-                resp = f.result()
-                accepted = len(resp.goals_canceling) > 0
+                resp = future.result()
+                code = int(resp.return_code)
+                if code == 0 and not any(
+                    bytes(g.goal_id.uuid) == bytes(handle.goal_id.uuid)
+                    for g in resp.goals_canceling
+                ):
+                    code = 1
             except Exception:
-                accepted = False
-            self._event(
-                "actionStatus",
-                "info" if accepted else "warning",
-                {"event": "cancelAccepted" if accepted else "cancelRejected", "goalId": goal_id},
-            )
+                code = 1
+            done(code if code in range(4) else 1)
 
-        cf.add_done_callback(_cancel_done)
-
-    # ------------------------------------------------------------------
-    # 주기 tick (stale 토픽, 커맨드 워치독) — 1초 타이머
-    # ------------------------------------------------------------------
+        try:
+            handle.cancel_goal_async().add_done_callback(completed)
+        except Exception:
+            done(1)
 
     def tick(self) -> None:
         now = time.monotonic()
+        for action in self.actions.values():
+            if action.result_retries:
+                for gid, (due, retry) in list(action.result_retries.items()):
+                    if now >= due:
+                        del action.result_retries[gid]
+                        retry()
         for observe_state in self.observes.values():
             thr = observe_state.spec.stale_after_ms
             if not thr or observe_state.stale_flagged or observe_state.last_arrival_mono is None:
@@ -1217,12 +1319,10 @@ class GenericROS2Adapter:
         for command_state in self.commands.values():
             self.node.destroy_publisher(command_state.publisher)
         self.commands.clear()
-        for entry in self.services.values():
-            self.node.destroy_client(entry["client"])
-        self.services.clear()
-        for action_state in self.actions.values():
-            action_state.client.destroy()
-        self.actions.clear()
+        for key in list(self.services):
+            self.unbind_service(key)
+        for key in list(self.actions):
+            self.unbind_action(key)
 
 
 # TranscodeError는 호출자 대상 계약면의 일부.

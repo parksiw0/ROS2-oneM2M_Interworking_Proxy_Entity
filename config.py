@@ -109,6 +109,7 @@ CONFIG = {
         "stale_exempt_topics": ["robot_description", "tf_static"],
         "self_echo_window_sec": 0.5,
         "qos_event_coalesce_sec": 5.0,
+        "goal_retention_sec": 3600,  # 종료된 Goal을 이후 stat 스냅샷에 유지하는 기간
         "command_ack_timeout_ms": 5000,  # DDS 수신 확인 대기; 로봇 실행 완료와 별개
         "max_total_write_hz": 0,  # 0: 전역 쓰기 속도 제한 없음
         "suitability": {"large_payload_bytes": 49152},
@@ -145,8 +146,7 @@ CONFIG = {
         "service": {"timeout_ms": 5000, "access": {"enabled": not OBSERVE_ONLY}},
         "action": {
             "timeout_ms": 0,  # 0: 서버 소멸을 discovery로 감지
-            "feedback": "sampled",
-            "feedback_sample": {"min_interval_ms": 500},
+            "feedback": "log",
             "access": {"enabled": not OBSERVE_ONLY},
         },
     },

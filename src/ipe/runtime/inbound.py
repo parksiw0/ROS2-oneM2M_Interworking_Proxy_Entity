@@ -8,16 +8,17 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
 
+from ipe.adapter.messages import TranscodeError
 from ipe.core.command import CommandDispatchManager
-from ipe.core.common import deep_merge as _deep_merge
-from ipe.core.common import project_top_level as _project
+from ipe.core.goals import TERMINAL, GoalStates, cancel_response
 from ipe.core.models import ActionSpec, ServiceSpec, TopicSpec
 from ipe.core.payload import ct_to_epoch as _ct_to_epoch
 from ipe.core.payload import expiration_to_epoch
 from ipe.core.pipeline import Op
 from ipe.core.transaction import ActionTransactionManager, ServiceTransactionManager
-from ipe.core.vocab import CLASS_OBSERVE_BULK, CLASS_TERMINAL
+from ipe.core.vocab import CLASS_TERMINAL
 from ipe.onem2m.catchup import CatchUpSweeper
 from ipe.onem2m.notification import Notification
 from ipe.onem2m.resource_ops import ResourceOps
@@ -31,9 +32,6 @@ if TYPE_CHECKING:
     from ipe.runtime.status import StatusPublisher
 
 log = logging.getLogger(__name__)
-
-
-GOAL_STATUS_TO_REASON = {4: "succeeded", 5: "canceled", 6: "aborted"}
 
 
 class InboundProcessor:
@@ -66,6 +64,9 @@ class InboundProcessor:
             lambda spec, payload: self.adapter.validate_command(spec, payload),
         )
         self._inflight: dict[tuple[str, str], set[str]] = {}
+        self._goals: dict[tuple[str, str], GoalStates] = {}
+        self._goal_deadlines: dict[str, float] = {}
+        self._service_pending: dict[str, InboundEvent] = {}
         self._confirm_pending: dict[str, tuple[str, str, str]] = {}
         self._approval_prompter: Any = None
         self._approval_requests_emitted: set[str] = set()
@@ -92,15 +93,23 @@ class InboundProcessor:
     def sweep_timeouts(self) -> None:
         now = time.time()
         for corr in self.svc_tx.sweep_timeouts(now):
+            ev = self._service_pending.pop(corr, None)
+            if ev is not None:
+                self.adapter.forget_service_request(corr)
+                self._service_response(ev, corr, code="TIMEOUT")
             self._finish_timed_out(corr, now)
             self.outbound.emit_event(
-                "serviceStatus", "warning", {"event": "timeout", "requestId": corr}
+                "serviceStatus", "warning", {"event": "timeout", "requestID": corr}
             )
-        for corr in self.act_tx.sweep_timeouts(now):
-            self._finish_timed_out(corr, now)
-            self.outbound.emit_event(
-                "actionStatus", "warning", {"event": "timeout", "goalId": corr}
-            )
+        for states in self._goals.values():
+            states.prune()
+        for goal, deadline in list(self._goal_deadlines.items()):
+            if time.monotonic() >= deadline:
+                # A D1 local timeout cannot terminate a ROS goal. Keep listening.
+                del self._goal_deadlines[goal]
+                self.outbound.emit_event(
+                    "actionStatus", "warning", {"event": "timeout", "goalID": goal}
+                )
 
     def _finish_timed_out(self, corr: str, now: float) -> None:
         for (robot, iface), requests in list(self._inflight.items()):
@@ -117,6 +126,15 @@ class InboundProcessor:
             elif ev.kind.startswith("_"):
                 continue
             else:
+                if ev.kind == "service":
+                    self._service_response(ev, corr, code="UNAVAILABLE")
+                if ev.kind == "action_goal":
+                    self._write(
+                        ev,
+                        "goalResponse",
+                        {"goalID": corr, "accepted": False, "stamp": {"sec": 0, "nanosec": 0}},
+                        rn=f"gres_{corr}",
+                    )
                 self.outbound.emit_event(
                     self._status_category(ev.kind),
                     "warning",
@@ -141,6 +159,13 @@ class InboundProcessor:
             if tx["state"] in active_states:
                 terminal = "shutdownAbandoned" if tx["kind"] == "action" else "failed"
                 self.state.update_transaction(tx["corr_id"], terminal, now)
+                if tx["kind"] == "service":
+                    rid = tx["corr_id"]
+                    pending = self._service_pending.pop(rid, None)
+                    if pending is not None:
+                        self.adapter.forget_service_request(rid)
+                        self._service_response(pending, rid, code="UNAVAILABLE")
+                        self._finish(pending.robot_id, pending.interface, rid, "failed", now)
                 self.outbound.emit_event(
                     "actionStatus" if tx["kind"] == "action" else "serviceStatus",
                     "warning",
@@ -174,6 +199,9 @@ class InboundProcessor:
             return self._admit(path_key, notif)
 
     def _admit(self, path_key: str, notif: Notification) -> str:
+        if notif.net != 3 or not notif.cin_ri or not isinstance(notif.con, dict):
+            log.error("invalid CIN notification on %s", path_key)
+            return "invalid"
         ev = self.registry.routes.route(path_key, notif)
         if ev is None:
             if self.registry.routes_staging.is_set():
@@ -184,9 +212,18 @@ class InboundProcessor:
             return "invalid"
         if notif.cr is not None and notif.cr == self.registry.aei:
             return "denied"  # 알림 루프 방지 불변식 (cr == 자기 aei)
-        if notif.net != 3 or not notif.cin_ri or notif.con is None:
-            log.error("invalid CIN notification on %s", path_key)
-            return "invalid"
+        if ev.kind in ("service", "action_goal", "cancel"):
+            try:
+                value = ev.correlation_id
+                if (
+                    not isinstance(value, str)
+                    or (ev.kind == "service" and UUID(value).version != 4)
+                    or str(UUID(value)) != value.lower()
+                ):
+                    raise ValueError
+            except ValueError:
+                log.error("invalid correlation UUID on %s", path_key)
+                return "invalid"
         if ev.kind == "decision":
             corr = ev.event_id or ev.correlation_id or ""
         elif ev.kind == "cancel":
@@ -209,7 +246,8 @@ class InboundProcessor:
             )
             return "duplicate"
         ev.ingest_monotonic = time.monotonic()
-        ok = self.queue.put_control(ev) if ev.kind == "cancel" else self.queue.put_normal(ev)
+        # Preserve greq/creq order even when both arrived before executor drain.
+        ok = self.queue.put_normal(ev)
         if not ok:
             self.state.mark_overflow(ev.robot_id, ev.interface, corr, now)
             log.error("inbound overflow: %s (%s)", path_key, corr)
@@ -511,81 +549,83 @@ class InboundProcessor:
         )
         return normalized == "approve"
 
+    def _write(
+        self, ev: InboundEvent, view: str, content: dict[str, Any], rn: str | None = None
+    ) -> None:
+        path = self.registry.path_map.get((ev.robot_id, ev.interface, view))
+        if path:
+            self.outbound.put_terminal(
+                Op(
+                    "create_cin",
+                    path,
+                    content,
+                    ev.robot_id,
+                    ev.interface,
+                    view,
+                    CLASS_TERMINAL,
+                    rn=rn,
+                )
+            )
+
+    def _service_response(
+        self,
+        ev: InboundEvent,
+        corr: str,
+        data: dict[str, Any] | None = None,
+        *,
+        code: str | None = None,
+    ) -> None:
+        body = {"error": {"code": code}} if code else {"data": data}
+        self._write(ev, "response", {"requestID": corr, **body}, rn=f"res_{corr}")
+
     def _dispatch_service(self, ev: InboundEvent, corr: str) -> None:
         spec: ServiceSpec | None = self.registry.specs_by_key.get(
             ("service", ev.robot_id, ev.interface)
         )
         now = time.time()
-        if spec is None:
-            self._service_event(ev, corr, "rejected", "notBound")
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
-            return
-        if not spec.access_enabled:
-            self._service_event(ev, corr, "rejected", "accessDenied")
-            self._finish(ev.robot_id, ev.interface, corr, "accessDenied", now)
-            return
-        if spec.confirm == "required":
-            self._service_event(ev, corr, "rejected", "pendingConfirmation")
+        if spec is None or not spec.access_enabled or spec.confirm == "required":
+            self._service_response(ev, corr, code="UNAVAILABLE")
+            self._service_event(ev, corr, "rejected", "unavailable")
             self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
             return
         if self.svc_tx.begin(corr, now, timeout_ms=spec.timeout_ms) == "duplicate":
             self._service_event(ev, corr, "duplicate", "")
+            self._finish(ev.robot_id, ev.interface, corr, "duplicate", now)
             return
+        self._service_pending[corr] = ev
         self._inflight.setdefault((ev.robot_id, ev.interface), set()).add(corr)
-        if not self.adapter.server_available("service", (ev.robot_id, ev.interface)):
-            self.svc_tx.set_state(corr, "failed", now)
-            self._service_event(ev, corr, "failed", "serverUnavailable")
-            self._finish(ev.robot_id, ev.interface, corr, "failed", now)
-            return
-        payload = dict(ev.payload or {})
-        payload.pop("requestId", None)
-        merged = (
-            _deep_merge(dict(spec.request_template), payload) if spec.request_template else payload
-        )
-        self.svc_tx.set_state(corr, "accepted", now)
 
-        def done(
-            resp: dict[str, Any] | None, err: str | None, _ev: InboundEvent = ev, _corr: str = corr
-        ) -> None:
-            # executor Task 컨텍스트: 상태 기록 + enqueue만 허용
+        def complete(data: dict[str, Any] | None = None, code: str | None = None) -> None:
             t = time.time()
-            if err is not None:
-                if not self.svc_tx.set_state(_corr, "failed", t):
-                    return
-                self._service_event(_ev, _corr, "failed", err)
-                self._finish(_ev.robot_id, _ev.interface, _corr, "failed", t)
-                return
-            if not self.svc_tx.set_state(_corr, "responded", t):
-                return
-            resp_path = self.registry.path_map.get((_ev.robot_id, _ev.interface, "response"))
-            if resp_path:
-                if spec.response_fields:
-                    resp = _project(resp or {}, spec.response_fields)
-                self.outbound.put_terminal(
-                    Op(
-                        "create_cin",
-                        resp_path,
-                        {"requestId": _corr, "response": resp},
-                        _ev.robot_id,
-                        _ev.interface,
-                        "response",
-                        CLASS_TERMINAL,
-                    )
-                )
-            self._service_event(_ev, _corr, "responded", "")
-            self._finish(_ev.robot_id, _ev.interface, _corr, "succeeded", t)
+            if spec.timeout_ms and (t - now) * 1000 >= spec.timeout_ms:
+                code = "TIMEOUT"
+            state = "timeout" if code == "TIMEOUT" else "failed" if code else "responded"
+            if not self.svc_tx.set_state(corr, state, t):
+                return  # timeout or previous completion won
+            self._service_pending.pop(corr, None)
+            self._service_response(ev, corr, data, code=code)
+            self._service_event(ev, corr, state, code or "")
+            self._finish(ev.robot_id, ev.interface, corr, "failed" if code else "succeeded", t)
 
-        try:
-            sent = self.adapter.call_service(spec, merged, done)
-            err = None if sent else "callFailed"
-        except Exception as e:
-            sent, err = False, str(e)
-        if not sent:
-            self.svc_tx.set_state(corr, "rejected", time.time())
-            self._service_event(ev, corr, "rejected", err or "")
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", time.time())
+        def done(resp: dict[str, Any] | None, err: str | None) -> None:
+            complete(resp, "CALL_FAILED" if err is not None or resp is None else None)
+
+        data = (ev.payload or {}).get("data")
+        if not isinstance(data, dict):
+            complete(code="BAD_REQUEST")
             return
-        self.svc_tx.set_state(corr, "invoked", time.time())
+        try:
+            if not self.adapter.server_available("service", (ev.robot_id, ev.interface)):
+                complete(code="UNAVAILABLE")
+                return
+            self.svc_tx.set_state(corr, "invoked", now)
+            if not self.adapter.call_service(spec, data, corr, done):
+                complete(code="CALL_FAILED")
+        except (TranscodeError, AssertionError, TypeError, OverflowError):
+            complete(code="BAD_REQUEST")
+        except Exception:
+            log.exception("service dispatch failed on %s", ev.interface)
+            complete(code="INTERNAL")
 
     def _service_event(self, ev: InboundEvent, corr: str, status: str, detail: str) -> None:
         self.outbound.emit_event(
@@ -595,175 +635,118 @@ class InboundProcessor:
                 "event": status,
                 "interface": ev.interface,
                 "robot": ev.robot_id,
-                "requestId": corr,
+                "requestID": corr,
                 "detail": detail,
             },
         )
 
+    def _states(self, ev: InboundEvent) -> GoalStates:
+        key = (ev.robot_id, ev.interface)
+        if key not in self._goals:
+            self._goals[key] = GoalStates(self.registry.rc.policy.get("goal_retention_sec", 3600))
+        return self._goals[key]
+
+    def _transition(self, ev: InboundEvent, gid: str, status: int) -> None:
+        states = self._states(ev)
+        states.transition(gid, status, lambda body: self._write(ev, "actionStatus", body))
+        if status in (2, 3) and states.status.get(gid) == status:
+            self.act_tx.set_state(gid, "executing" if status == 2 else "canceling", time.time())
+
     def _dispatch_goal(self, ev: InboundEvent, corr: str) -> None:
-        spec: ActionSpec | None = self.registry.specs_by_key.get(
-            ("action", ev.robot_id, ev.interface)
-        )
+        key = (ev.robot_id, ev.interface)
+        spec: ActionSpec | None = self.registry.specs_by_key.get(("action", *key))
         now = time.time()
-        if spec is None:
-            self._action_event(ev, corr, 0, "goalRejected", "notBound")
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
+        timeout = spec.timeout_ms if spec else 0
+        if self.act_tx.begin(corr, now, timeout_ms=timeout) == "duplicate":
+            self._finish(*key, corr, "duplicate", now)
             return
-        if not spec.access_enabled:
-            self._action_event(ev, corr, 0, "goalRejected", "accessDenied")
-            self._finish(ev.robot_id, ev.interface, corr, "accessDenied", now)
-            return
-        if spec.confirm == "required":
-            self._action_event(ev, corr, 0, "goalRejected", "pendingConfirmation")
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
-            return
-        if self.act_tx.begin(corr, now, timeout_ms=spec.timeout_ms) == "duplicate":
-            self._action_event(ev, corr, 0, "duplicateGoal", "")
-            return
-        self._inflight.setdefault((ev.robot_id, ev.interface), set()).add(corr)
-        if not self.adapter.server_available("action", (ev.robot_id, ev.interface)):
-            self.act_tx.set_state(corr, "serverUnavailable", now)
-            self._action_event(ev, corr, 0, "serverUnavailable", "")
-            self._finish(ev.robot_id, ev.interface, corr, "failed", now)
-            return
-        payload = dict(ev.payload or {})
-        payload.pop("goalId", None)
-        goal = _deep_merge(dict(spec.goal_template), payload) if spec.goal_template else payload
-        if spec.goal_fields:
-            goal = _project(goal, spec.goal_fields, strict=True)
+        self._inflight.setdefault(key, set()).add(corr)
+        if timeout:
+            self._goal_deadlines[corr] = time.monotonic() + timeout / 1000
+        early: list[int] = []
+        acknowledged = False
 
-        fb_interval = spec.feedback_sample.interval_sec if spec.feedback_sample else 0.0
-        fb_last = {"t": 0.0}
+        def status(gid: str, value: int) -> None:
+            if not acknowledged:
+                early.append(value)
+            elif gid in self._inflight.get(key, ()):
+                self._transition(ev, gid, value)
 
-        def on_goal_response(goal_id: str, accepted: bool) -> None:
-            t = time.time()
-            if not self.act_tx.set_state(
-                goal_id, "goalAccepted" if accepted else "goalRejected", t
+        def response(gid: str, accepted: bool, stamp: dict[str, int]) -> None:
+            nonlocal acknowledged
+            if acknowledged or not self.act_tx.set_state(
+                gid, "goalAccepted" if accepted else "goalRejected", time.time()
             ):
                 return
-            if accepted:
-                self._action_event(ev, goal_id, 2, None, "accepted")
+            acknowledged = True
+            self._write(
+                ev,
+                "goalResponse",
+                {"goalID": gid, "accepted": accepted, "stamp": stamp},
+                rn=f"gres_{gid}",
+            )
+            if not accepted:
+                self._finish(*key, gid, "rejected", time.time())
+                return
+            status(gid, 1)
+            for value in early:
+                status(gid, value)
+            early.clear()
+
+        def feedback(gid: str, data: dict[str, Any]) -> None:
+            if gid in self._inflight.get(key, ()):
+                self._write(ev, "feedback", {"goalID": gid, "data": data})
+
+        def result(gid: str, value: int, data: dict[str, Any] | None) -> None:
+            valid = value in TERMINAL and data is not None
+            if not self.act_tx.set_state(gid, "resultReceived" if valid else "failed", time.time()):
+                return
+            if valid:
+                self._transition(ev, gid, value)
+                self._write(
+                    ev, "result", {"goalID": gid, "status": value, "data": data}, rn=f"rslt_{gid}"
+                )
             else:
-                self._action_event(ev, goal_id, 0, "goalRejected", "")
-                self._finish(ev.robot_id, ev.interface, goal_id, "rejected", t)
-
-        def on_feedback(goal_id: str, fb: dict[str, Any]) -> None:
-            if goal_id not in self._inflight.get((ev.robot_id, ev.interface), ()):
-                return
-            if spec.feedback != "log" and fb_interval:
-                now_m = time.monotonic()
-                if now_m - fb_last["t"] < fb_interval:
-                    return  # 샘플링은 유일하게 허용된 feedback 드롭
-                fb_last["t"] = now_m
-            seq = self.act_tx.next_feedback_seq(goal_id, time.time())
-            path = self.registry.path_map.get((ev.robot_id, ev.interface, "feedback"))
-            if path:
-                if spec.feedback_fields:
-                    fb = _project(fb, spec.feedback_fields)
-                self.outbound.queue.put(
-                    Op(
-                        "create_cin",
-                        path,
-                        {"goalId": goal_id, "feedbackSeq": seq, "feedback": fb},
-                        ev.robot_id,
-                        ev.interface,
-                        "feedback",
-                        CLASS_OBSERVE_BULK,
-                    ),
-                    CLASS_OBSERVE_BULK,
+                self.outbound.emit_event(
+                    "actionStatus", "error", {"event": "resultUnavailable", "goalID": gid}
                 )
+            self._finish(*key, gid, "succeeded" if valid else "failed", time.time())
 
-        def on_result(goal_id: str, status_int: int, result: dict[str, Any]) -> None:
-            t = time.time()
-            if not self.act_tx.set_state(goal_id, "resultReceived", t):
-                return
-            reason = GOAL_STATUS_TO_REASON.get(status_int, "failed")
-            path = self.registry.path_map.get((ev.robot_id, ev.interface, "result"))
-            if path:
-                if spec.result_fields:
-                    result = _project(result, spec.result_fields)
-                self.outbound.put_terminal(
-                    Op(
-                        "create_cin",
-                        path,
-                        {
-                            "goalId": goal_id,
-                            "goalStatus": status_int,
-                            "terminationReason": reason,
-                            "result": result,
-                        },
-                        ev.robot_id,
-                        ev.interface,
-                        "result",
-                        CLASS_TERMINAL,
-                    )
-                )
-            self._action_event(ev, goal_id, status_int, reason, "")
-            self._finish(ev.robot_id, ev.interface, goal_id, "succeeded", t)
-
+        data = (ev.payload or {}).get("data")
         try:
-            sent = self.adapter.send_goal(
-                spec, corr, goal, on_goal_response, on_feedback, on_result
-            )
-        except Exception as e:
-            from ipe.adapter.messages import TranscodeError
-
-            reason = "goalRejected" if isinstance(e, TranscodeError) else "failed"
-            terminal = "rejected" if isinstance(e, TranscodeError) else "failed"
-            self.act_tx.set_state(
-                corr, "goalRejected" if terminal == "rejected" else "failed", time.time()
-            )
-            self._action_event(ev, corr, 0, reason, str(e))
-            self._finish(ev.robot_id, ev.interface, corr, terminal, time.time())
-            return
-        if not sent:
-            self.act_tx.set_state(corr, "failed", time.time())
-            self._action_event(ev, corr, 0, "failed", "sendFailed")
-            self._finish(ev.robot_id, ev.interface, corr, "failed", time.time())
-            return
-        self.act_tx.set_state(corr, "goalSent", time.time())
+            if (
+                spec
+                and spec.access_enabled
+                and spec.confirm != "required"
+                and isinstance(data, dict)
+                and self.adapter.server_available("action", key)
+            ):
+                self.act_tx.set_state(corr, "goalSent", now)
+                if self.adapter.send_goal(spec, corr, data, response, feedback, result, status):
+                    return
+        except Exception:
+            log.exception("goal rejected on %s", ev.interface)
+        response(corr, False, {"sec": 0, "nanosec": 0})
 
     def _dispatch_cancel(self, ev: InboundEvent, corr: str) -> None:
-        spec: ActionSpec | None = self.registry.specs_by_key.get(
-            ("action", ev.robot_id, ev.interface)
-        )
-        goal_id = (ev.payload or {}).get("goalId") or corr
-        now = time.time()
-        if spec is None:
-            self._finish(ev.robot_id, ev.interface, corr, "rejected", now)
-            return
-        if not spec.access_enabled:
-            self._action_event(ev, goal_id, 0, "cancelRejected", "accessDenied")
-            self._finish(ev.robot_id, ev.interface, corr, "accessDenied", now)
-            return
-        verdict = self.adapter.cancel_goal(spec, goal_id)
-        if verdict == "unknown":
-            self._action_event(ev, goal_id, 0, "cancelRejected", "unknownGoal")
-        else:
-            self.act_tx.set_state(goal_id, "canceling", now)
-        self._finish(ev.robot_id, ev.interface, corr, "succeeded", now)
+        key = (ev.robot_id, ev.interface)
+        spec = self.registry.specs_by_key.get(("action", *key))
+        gid = str(ev.correlation_id)
 
-    def _action_event(
-        self, ev: InboundEvent, goal_id: str, status_int: int, reason: str | None, detail: str
-    ) -> None:
-        path = self.registry.path_map.get((ev.robot_id, ev.interface, "actionStatus"))
-        if path:
-            self.outbound.put_terminal(
-                Op(
-                    "create_cin",
-                    path,
-                    {
-                        "goalId": goal_id,
-                        "goalStatus": status_int,
-                        "terminationReason": reason,
-                        "detail": detail,
-                    },
-                    ev.robot_id,
-                    ev.interface,
-                    "actionStatus",
-                    CLASS_TERMINAL,
-                )
-            )
+        def completed(code: int) -> None:
+            self._write(ev, "cancelResponse", cancel_response(gid, code))
+            if code == 0:
+                self._transition(ev, gid, 3)
+            self._finish(*key, corr, "succeeded" if code == 0 else "rejected", time.time())
+
+        if self._states(ev).status.get(gid) in TERMINAL:
+            completed(3)
+        elif gid not in self._inflight.get(key, ()):
+            completed(2)
+        elif not spec or not spec.access_enabled:
+            completed(1)
+        else:
+            self.adapter.cancel_goal(spec, gid, completed)
 
     def _dispatch_decision(self, ev: InboundEvent, corr: str) -> None:
         """확인 워크플로 결정 수신(§5.4) — approve는 재시작 없이 게이트를 연다.
@@ -783,6 +766,7 @@ class InboundProcessor:
         )
 
     def _finish(self, robot: str, iface: str, corr: str, terminal: str, ts: float) -> bool:
+        self._goal_deadlines.pop(corr, None)
         requests = self._inflight.get((robot, iface))
         if requests is not None:
             requests.discard(corr)
@@ -817,7 +801,7 @@ class InboundProcessor:
                 log.debug("input example skipped for %s: %s", iface, e)
                 example = None
             if example is not None:
-                rn = f"ie_{kind}_{self._safe(robot)}_{self._safe(iface)}"[:60]
+                # Examples contain fresh UUIDs. put_terminal assigns one rn per publication.
                 self.outbound.put_terminal(
                     Op(
                         "create_cin",
@@ -835,7 +819,6 @@ class InboundProcessor:
                         iface,
                         "input_example",
                         CLASS_TERMINAL,
-                        rn=rn,
                     )
                 )
         # confirm: required → 제안 게시 + 보류 등록(§5.4)
@@ -869,9 +852,15 @@ class InboundProcessor:
         if kind == "command" and spec.msg_type:
             return make_input_example(get_message(spec.msg_type))
         if kind == "service" and spec.srv_type:
-            return make_input_example(get_service(spec.srv_type).Request)
+            return {
+                "requestID": str(uuid4()),
+                "data": make_input_example(get_service(spec.srv_type).Request),
+            }
         if kind == "action" and spec.action_type:
-            return make_input_example(get_action(spec.action_type).Goal)
+            return {
+                "goalID": str(uuid4()),
+                "data": make_input_example(get_action(spec.action_type).Goal),
+            }
         return None
 
     def terminate_inflight(self, robot: str, iface: str) -> None:
@@ -888,19 +877,21 @@ class InboundProcessor:
                     "warning",
                     {
                         "event": "serverUnavailable",
-                        "goalId": corr,
+                        "goalID": corr,
                         "interface": iface,
                         "robot": robot,
                     },
                 )
             elif tx["kind"] == "service" and not self.svc_tx.is_terminal(tx["state"]):
-                self.svc_tx.set_state(corr, "failed", now)
+                ev = self._service_pending.pop(corr, None)
+                if self.svc_tx.set_state(corr, "failed", now) and ev:
+                    self._service_response(ev, corr, code="UNAVAILABLE")
                 self.outbound.emit_event(
                     "serviceStatus",
                     "warning",
                     {
                         "event": "serverUnavailable",
-                        "requestId": corr,
+                        "requestID": corr,
                         "interface": iface,
                         "robot": robot,
                     },
@@ -927,7 +918,7 @@ class InboundProcessor:
                 self.outbound.emit_event(
                     "actionStatus",
                     "warning",
-                    {"event": "orphanedAtRestart", "goalId": t["corr_id"]},
+                    {"event": "orphanedAtRestart", "goalID": t["corr_id"]},
                 )
         for t in self.state.active_transactions("service"):
             if not self.svc_tx.is_terminal(t["state"]):
@@ -935,7 +926,7 @@ class InboundProcessor:
                 self.outbound.emit_event(
                     "serviceStatus",
                     "warning",
-                    {"event": "orphanedAtRestart", "requestId": t["corr_id"]},
+                    {"event": "orphanedAtRestart", "requestID": t["corr_id"]},
                 )
 
     def close(self) -> None:

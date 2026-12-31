@@ -110,7 +110,7 @@ class ActionSpec:
     interface: str
     action_type: str | None
     qos: dict[str, QoSSpec] = field(default_factory=dict)  # 채널 -> QoSSpec
-    feedback: FeedbackMode = "sampled"
+    feedback: FeedbackMode = "log"
     feedback_sample: SampleSpec | None = None
     goal_fields: list[str] | None = None
     feedback_fields: list[str] | None = None

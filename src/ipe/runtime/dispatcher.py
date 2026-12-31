@@ -14,12 +14,12 @@ from typing import Any
 
 from ipe.onem2m.notification import Notification
 
-# A cancel targets goalId but uses the CIN event_id for admission deduplication.
+# A cancel targets goalID but uses the CIN event_id for admission deduplication.
 CORRELATION_FIELDS: dict[str, str | None] = {
     "command": None,
-    "service": "requestId",
-    "action_goal": "goalId",
-    "cancel": "goalId",
+    "service": "requestID",
+    "action_goal": "goalID",
+    "cancel": "goalID",
     "decision": "proposalId",
 }
 

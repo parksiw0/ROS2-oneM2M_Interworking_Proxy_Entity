@@ -60,5 +60,5 @@ module = ["cerberus.*", "paho.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["rclpy.*", "rosidl_parser.*", "rosidl_runtime_py.*", "sklearn.*"]
+module = ["rclpy.*", "action_msgs.*", "unique_identifier_msgs.*", "rosidl_parser.*", "rosidl_runtime_py.*", "sklearn.*"]
 ignore_missing_imports = true

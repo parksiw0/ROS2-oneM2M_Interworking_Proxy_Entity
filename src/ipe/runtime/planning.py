@@ -735,7 +735,7 @@ def _resolve_actions(rules, discovered, ctx: _Ctx) -> list[ActionSpec]:
         timeout = merged.get("timeout_ms", 0)
         if termination_violation(timeout, ctx.refresh):
             raise ResolveError(termination_resolve_message("action", interface))
-        feedback = merged.get("feedback", "sampled")
+        feedback = merged.get("feedback", "log")
         fsample = _sample(merged.get("feedback_sample"))
         if feedback == "sampled" and fsample is None:
             # sampled 피드백이 항상 게이트를 갖게 하는 디스커버리 기본 폴백
